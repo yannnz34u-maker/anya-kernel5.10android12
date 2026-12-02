@@ -3,6 +3,16 @@ name: Specter-quantum-stable - Android 12 GKI 5.10 (KSU-Next / SukiSU Nova / Fin
 on:
   workflow_dispatch:
     inputs:
+      clang_version:
+        description: "Clang (aosp-23 = AOSP clang-r614150 23.0.1, aosp-24 = clang 24 dari URL di bawah)"
+        type: choice
+        default: "aosp-23"
+        options:
+          - aosp-23
+          - aosp-24
+      clang24_url:
+        description: "URL tarball clang 24 (wajib kalau clang_version = aosp-24)"
+        default: ""
       kernel_source:
         description: "Source kernel (wowo = linux-5.10-source 5.10.272, anya = anya-kernel5.10android12 5.10.275 + BORE/BBRv3)"
         type: choice
@@ -46,8 +56,8 @@ jobs:
       KERNEL_BRANCH: main
       KERNEL_VERSION: ${{ inputs.kernel_source == 'anya' && '5.10.275' || '5.10.272' }}
 
-      CLANG_VERSION: clang-r416183b
-      CLANG_BRANCH: android12-release
+      CLANG_CHOICE: ${{ inputs.clang_version }}
+      CLANG24_URL: ${{ inputs.clang24_url }}
 
       ROOT_VARIANT: ${{ inputs.root_variant }}
 
@@ -190,35 +200,61 @@ jobs:
             gcc-arm-linux-gnueabi
 
       # --------------------------------------------------
-      # 5. Download AOSP Clang
+      # 5. Download Clang (AOSP 23 / 24)
       # --------------------------------------------------
-      - name: Download AOSP Clang 12
+      - name: Download Clang (${{ inputs.clang_version }})
         shell: bash
         run: |
           set -euo pipefail
 
-          TOOLCHAIN_DIR="$HOME/toolchains/$CLANG_VERSION"
+          case "$CLANG_CHOICE" in
+            aosp-23)
+              CLANG_LABEL="AOSP clang-r614150 (23.0.1)"
+              CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main-kernel/clang-r614150.tar.gz"
+              ;;
+            aosp-24)
+              CLANG_LABEL="Clang 24 (custom URL)"
+              CLANG_URL="$CLANG24_URL"
+              if [[ -z "$CLANG_URL" ]]; then
+                echo "::error::clang_version=aosp-24 butuh input clang24_url (belum ada prebuilt AOSP resmi untuk clang 24)"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::clang_version tidak dikenal: $CLANG_CHOICE"
+              exit 1
+              ;;
+          esac
 
-          mkdir -p "$TOOLCHAIN_DIR"
-          cd "$TOOLCHAIN_DIR"
+          EXTRACT_DIR="$HOME/toolchains/$CLANG_CHOICE"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          cd "$EXTRACT_DIR"
 
-          echo "Downloading AOSP Clang:"
+          echo "Downloading $CLANG_LABEL:"
           echo "$CLANG_URL"
 
           curl -L --fail --retry 5 \
             "$CLANG_URL" \
-            -o clang.tar.gz
+            -o clang.tar
 
-          tar -xzf clang.tar.gz
-          rm -f clang.tar.gz
+          # tar mendeteksi gz/xz/zst otomatis
+          tar -xf clang.tar
+          rm -f clang.tar
 
-          if [[ ! -x "$TOOLCHAIN_DIR/bin/clang" ]]; then
+          # Archive bisa langsung berisi bin/, atau dibungkus satu folder
+          CLANG_BIN="$(find "$EXTRACT_DIR" -maxdepth 3 \
+            -path '*/bin/clang' -print -quit)"
+
+          if [[ -z "$CLANG_BIN" || ! -x "$CLANG_BIN" ]]; then
             echo "::error::Clang executable not found"
             exit 1
           fi
 
+          TOOLCHAIN_DIR="$(dirname "$(dirname "$CLANG_BIN")")"
+
+          echo "CLANG_LABEL=$CLANG_LABEL" >> "$GITHUB_ENV"
           echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
           echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
 
@@ -702,7 +738,7 @@ jobs:
 
           echo "===== BUILD INFORMATION ====="
           echo "Kernel: $KERNEL_VERSION"
-          echo "Compiler: $CLANG_VERSION"
+          echo "Compiler: $CLANG_LABEL"
           echo "Localversion: $LOCALVERSION"
           echo "Root: $ROOT_LABEL"
           echo "Build jobs: $(nproc)"
