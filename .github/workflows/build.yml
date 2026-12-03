@@ -1,20 +1,11 @@
 
-name: pray-for-silva - Android 12 GKI 5.10.275
+name: Specter-quantum - Android 12 GKI 5.10.275 Vanilla
 
 on:
   workflow_dispatch:
     inputs:
-      clang_version:
-        description: "AOSP Clang version"
-        required: true
-        type: choice
-        default: "clang-r416183b"
-        options:
-          - clang-r416183b
-
       build_jobs:
-        description: "Build parallel jobs"
-        required: true
+        description: "Number of parallel build jobs"
         type: choice
         default: "4"
         options:
@@ -24,8 +15,7 @@ on:
           - "8"
 
       build_zip:
-        description: "Build AnyKernel3 ZIP"
-        required: true
+        description: "Build AnyKernel3 Universal ZIP"
         type: boolean
         default: true
 
@@ -33,53 +23,112 @@ permissions:
   contents: read
 
 concurrency:
-  group: pray-for-silva-${{ github.ref }}
+  group: specter-quantum-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build pray-for-silva
+    name: Specter-quantum Android 12 GKI 5.10
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 360
 
     env:
+      KERNEL_SOURCE: anya
+      KERNEL_SLUG: yannnz34u-maker/anya-kernel5.10android12
+      KERNEL_BRANCH: main
       KERNEL_VERSION: "5.10.275"
-      KBUILD_BUILD_USER: "userbuild"
-      KBUILD_BUILD_HOST: "pray-for-silva"
-      LOCALVERSION: "-pray-for-silva"
+
+      CLANG_VERSION: clang-r416183b
+      CLANG_BRANCH: android12-release
+
+      KBUILD_BUILD_USER: userbuild
+      KBUILD_BUILD_HOST: Specter-quantum
+
+      LOCALVERSION: -Specter-quantum
+
+      CROSS_COMPILE: aarch64-linux-gnu-
+      CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
 
     steps:
+      # --------------------------------------------------
+      # 1. Checkout Kernel Source
+      # --------------------------------------------------
       - name: Checkout Kernel Source
         uses: actions/checkout@v4
         with:
-          repository: yannnz34u-maker/anya-kernel5.10android12
-          ref: main
-          fetch-depth: 0
+          repository: ${{ env.KERNEL_SLUG }}
+          ref: ${{ env.KERNEL_BRANCH }}
+          path: kernel-source
+          fetch-depth: 1
 
+      # --------------------------------------------------
+      # 2. Detect Kernel Directory
+      # --------------------------------------------------
       - name: Detect Kernel Directory
         shell: bash
         run: |
           set -euo pipefail
-          echo "KERNEL_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
-          echo "OUT_DIR=$RUNNER_TEMP/pray-for-silva-out" >> "$GITHUB_ENV"
 
+          cd "$GITHUB_WORKSPACE/kernel-source"
+
+          if [[ -f Makefile ]] && grep -q '^VERSION = 5$' Makefile; then
+            KERNEL_DIR="$PWD"
+          elif [[ -f kernel-5.10-source/Makefile ]]; then
+            KERNEL_DIR="$PWD/kernel-5.10-source"
+          else
+            KERNEL_DIR="$(find -P "$PWD" \
+              -mindepth 2 \
+              -maxdepth 5 \
+              -type f \
+              -name Makefile \
+              -not -path '*/.git/*' \
+              -print -quit | xargs -r dirname)"
+          fi
+
+          if [[ -z "${KERNEL_DIR:-}" || ! -f "$KERNEL_DIR/Makefile" ]]; then
+            echo "::error::Kernel Makefile not found"
+            exit 1
+          fi
+
+          echo "KERNEL_DIR=$KERNEL_DIR" >> "$GITHUB_ENV"
+
+          # External output directory prevents out/source symlink loops.
+          echo "OUT_DIR=$RUNNER_TEMP/specter-quantum-out" >> "$GITHUB_ENV"
+
+          echo "Kernel directory: $KERNEL_DIR"
+
+      # --------------------------------------------------
+      # 3. Verify Kernel Version
+      # --------------------------------------------------
       - name: Verify Kernel Version
         shell: bash
         run: |
           set -euo pipefail
 
-          VERSION=$(make -s kernelversion)
+          cd "$KERNEL_DIR"
 
-          echo "Detected kernel: $VERSION"
+          VERSION=$(awk '/^VERSION =/{print $3}' Makefile)
+          PATCHLEVEL=$(awk '/^PATCHLEVEL =/{print $3}' Makefile)
+          SUBLEVEL=$(awk '/^SUBLEVEL =/{print $3}' Makefile)
 
-          if [[ "$VERSION" != "$KERNEL_VERSION" ]]; then
-            echo "::error::Expected $KERNEL_VERSION but found $VERSION"
+          KERNEL_VER="$VERSION.$PATCHLEVEL.$SUBLEVEL"
+
+          echo "Detected: $KERNEL_VER"
+          echo "Required: $KERNEL_VERSION"
+
+          if [[ "$KERNEL_VER" != "$KERNEL_VERSION" ]]; then
+            echo "::error::Kernel version mismatch"
             exit 1
           fi
 
+      # --------------------------------------------------
+      # 4. Install Dependencies
+      # --------------------------------------------------
       - name: Install Build Dependencies
         shell: bash
         run: |
+          set -euo pipefail
+
           sudo apt-get update
 
           sudo apt-get install -y \
@@ -95,43 +144,65 @@ jobs:
             lld \
             llvm \
             lz4 \
+            patch \
             pahole \
-            perl \
             python3 \
-            python-is-python3 \
+            python3-pip \
             rsync \
             unzip \
             zip \
-            zlib1g-dev
+            zstd \
+            gcc-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi
 
+      # --------------------------------------------------
+      # 5. Download AOSP Clang 12
+      # --------------------------------------------------
       - name: Download AOSP Clang 12
         shell: bash
         run: |
           set -euo pipefail
 
-          mkdir -p "$RUNNER_TEMP/clang"
+          TOOLCHAIN_DIR="$RUNNER_TEMP/toolchains/$CLANG_VERSION"
 
-          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/${{ inputs.clang_version }}.tar.gz"
+          mkdir -p "$TOOLCHAIN_DIR"
 
-          curl -fL --retry 3 "$URL" \
+          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
+
+          curl -fL --retry 5 \
+            "$CLANG_URL" \
             -o "$RUNNER_TEMP/clang.tar.gz"
 
           tar -xzf "$RUNNER_TEMP/clang.tar.gz" \
-            -C "$RUNNER_TEMP/clang"
+            -C "$TOOLCHAIN_DIR"
 
-          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          test -x "$TOOLCHAIN_DIR/bin/clang"
 
+          echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
+          echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
+
+      # --------------------------------------------------
+      # 6. Verify Compiler
+      # --------------------------------------------------
       - name: Verify AOSP Clang
         shell: bash
         run: |
           set -euo pipefail
 
           clang --version
+          llvm-ar --version
+          llvm-nm --version
           ld.lld --version
+
+          command -v clang
+          command -v ld.lld
 
           clang --version | grep -q "clang version 12"
 
-      - name: Prepare Kernel Build
+      # --------------------------------------------------
+      # 7. Prepare Build Environment
+      # --------------------------------------------------
+      - name: Prepare Build Environment
         shell: bash
         run: |
           set -euo pipefail
@@ -140,9 +211,17 @@ jobs:
 
           cd "$KERNEL_DIR"
 
-          echo "Source: $KERNEL_DIR"
+          rm -f localversion localversion.*
+          : > .scmversion
+
+          echo "Kernel: $KERNEL_VERSION"
+          echo "Name: Specter-quantum"
+          echo "Architecture: arm64"
           echo "Output: $OUT_DIR"
 
+      # --------------------------------------------------
+      # 8. Configure GKI Defconfig
+      # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
         run: |
@@ -150,68 +229,179 @@ jobs:
 
           cd "$KERNEL_DIR"
 
-          make O="$OUT_DIR" \
+          make -j"$(nproc)" \
+            O="$OUT_DIR" \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_COMPAT="$CROSS_COMPILE_COMPAT" \
+            HOSTCC=gcc \
+            HOSTCXX=g++ \
+            HOSTLD=ld \
             gki_defconfig
 
           test -f "$OUT_DIR/.config"
 
           echo "GKI defconfig generated."
 
-      - name: Configure Kernel Name
+      # --------------------------------------------------
+      # 9. Configure Specter-quantum Vanilla
+      # --------------------------------------------------
+      - name: Configure Specter-quantum Vanilla
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$KERNEL_DIR"
 
-          scripts/config --file "$OUT_DIR/.config" \
-            --set-str LOCALVERSION "-pray-for-silva" \
+          CONFIG="$OUT_DIR/.config"
+
+          # Kernel identity
+          ./scripts/config --file "$CONFIG" \
+            --set-str LOCALVERSION "-Specter-quantum" \
             --disable LOCALVERSION_AUTO
 
+          # Disable all KernelSU variants and SUSFS.
+          ./scripts/config --file "$CONFIG" \
+            --disable KSU \
+            --disable KSU_MANUAL_HOOK \
+            --disable KSU_KPROBES_HOOK \
+            --disable KSU_DEBUG \
+            --disable KSU_LSM_SECURITY_HOOKS \
+            --disable KSU_SUSFS \
+            --disable KSU_SUSFS_HAS_MAGIC_MOUNT \
+            --disable KSU_SUSFS_SUS_PATH \
+            --disable KSU_SUSFS_SUS_MOUNT \
+            --disable KSU_SUSFS_SUS_KSTAT \
+            --disable KSU_SUSFS_TRY_UMOUNT \
+            --disable KSU_SUSFS_ENABLE_LOG \
+            --disable KSU_SUSFS_OPEN_REDIRECT \
+            --disable KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --disable KSU_SUSFS_SPOOF_UNAME \
+            --disable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+
+          # Performance optimization
+          if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' arch/Kconfig; then
+            ./scripts/config --file "$CONFIG" \
+              --enable CC_OPTIMIZE_FOR_PERFORMANCE \
+              --disable CC_OPTIMIZE_FOR_SIZE
+          fi
+
+          # ThinLTO
+          if grep -Rqs '^config LTO_CLANG_THIN' arch/Kconfig init/Kconfig; then
+            ./scripts/config --file "$CONFIG" \
+              --enable LTO \
+              --enable LTO_CLANG \
+              --enable LTO_CLANG_THIN \
+              --disable LTO_CLANG_FULL \
+              --disable LTO_NONE
+          fi
+
+          # Stack protection
+          if grep -Rqs '^config STACKPROTECTOR_STRONG' security/Kconfig arch/Kconfig; then
+            ./scripts/config --file "$CONFIG" \
+              --enable STACKPROTECTOR \
+              --enable STACKPROTECTOR_STRONG
+          fi
+
+          # BORE if supported by source
+          if grep -Rqs '^config SCHED_BORE' kernel/sched kernel/Kconfig* 2>/dev/null; then
+            ./scripts/config --file "$CONFIG" --enable SCHED_BORE
+            echo "BORE enabled."
+          else
+            echo "::warning::BORE Kconfig not found"
+          fi
+
+          # BBR
+          if grep -q '^config TCP_CONG_BBR' net/ipv4/Kconfig; then
+            ./scripts/config --file "$CONFIG" \
+              --enable TCP_CONG_ADVANCED \
+              --enable TCP_CONG_BBR \
+              --enable DEFAULT_BBR \
+              --set-str DEFAULT_TCP_CONG bbr
+          fi
+
+          # Final dependency resolution
           make O="$OUT_DIR" \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_COMPAT="$CROSS_COMPILE_COMPAT" \
             olddefconfig
 
-          grep '^CONFIG_LOCALVERSION=' "$OUT_DIR/.config"
-
-      - name: Verify Kernel Configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          CONFIG="$OUT_DIR/.config"
-
-          echo "Checking configuration..."
+          echo "===== FINAL CONFIG ====="
 
           grep -E \
-            'CONFIG_LOCALVERSION=|CONFIG_LTO_CLANG_THIN=|CONFIG_SCHED_BORE=|CONFIG_NTSYNC=' \
+            'CONFIG_LOCALVERSION=|CONFIG_LTO_|CONFIG_SCHED_BORE=|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU=|CONFIG_KSU_SUSFS=' \
             "$CONFIG" || true
 
-          echo "Configuration check completed."
+          # Confirm Vanilla root configuration.
+          if grep -qE '^CONFIG_(KSU|KSU_SUSFS)=' "$CONFIG"; then
+            echo "::error::KSU/SUSFS still enabled"
+            exit 1
+          fi
 
-      - name: Build pray-for-silva Kernel
+          echo "Vanilla configuration verified."
+
+      # --------------------------------------------------
+      # 10. Build Specter-quantum Kernel
+      # --------------------------------------------------
+      - name: Build Specter-quantum Kernel
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$KERNEL_DIR"
+
+          LOG="$GITHUB_WORKSPACE/build.log"
+
+          echo "===== BUILD INFORMATION ====="
+          echo "Kernel: $KERNEL_VERSION"
+          echo "Kernel name: Specter-quantum"
+          echo "Compiler: $CLANG_VERSION"
+          echo "Build jobs: ${{ inputs.build_jobs }}"
+
+          set +e
 
           make -j"${{ inputs.build_jobs }}" \
             O="$OUT_DIR" \
             ARCH=arm64 \
             LLVM=1 \
             LLVM_IAS=1 \
-            LOCALVERSION="-pray-for-silva" \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            CROSS_COMPILE_COMPAT="$CROSS_COMPILE_COMPAT" \
+            HOSTCC=gcc \
+            HOSTCXX=g++ \
+            HOSTLD=ld \
+            LOCALVERSION="$LOCALVERSION" \
             KBUILD_BUILD_USER="$KBUILD_BUILD_USER" \
             KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST" \
-            Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+            Image modules 2>&1 | tee "$LOG"
 
-      - name: Verify Kernel Image
+          STATUS=${PIPESTATUS[0]}
+
+          set -e
+
+          if [[ "$STATUS" -ne 0 ]]; then
+            echo "::group::Compiler errors"
+
+            grep -n -m20 -B2 -A5 \
+              -E 'error:|undefined reference|ld.lld: error|No rule to make target' \
+              "$LOG" || true
+
+            echo "::endgroup::"
+
+            echo "::error::Specter-quantum build failed"
+            exit "$STATUS"
+          fi
+
+      # --------------------------------------------------
+      # 11. Verify Kernel Output
+      # --------------------------------------------------
+      - name: Verify Kernel Output
+        if: success()
         shell: bash
         run: |
           set -euo pipefail
@@ -228,8 +418,15 @@ jobs:
           cp "$IMAGE" "$GITHUB_WORKSPACE/output/Image"
           cp "$OUT_DIR/.config" "$GITHUB_WORKSPACE/output/kernel.config"
 
-          ls -lh "$GITHUB_WORKSPACE/output"
+          echo "===== IMAGE ====="
+          ls -lh "$GITHUB_WORKSPACE/output/Image"
 
+          echo "===== MODULES ====="
+          find -P "$OUT_DIR" -type f -name '*.ko' -print | head -50 || true
+
+      # --------------------------------------------------
+      # 12. Checkout AnyKernel3
+      # --------------------------------------------------
       - name: Checkout AnyKernel3
         if: success() && inputs.build_zip
         uses: actions/checkout@v4
@@ -237,21 +434,74 @@ jobs:
           repository: osm0sis/AnyKernel3
           ref: master
           path: AnyKernel3
+          fetch-depth: 1
 
-      - name: Configure Universal AnyKernel3
+      # --------------------------------------------------
+      # 13. Configure Universal AnyKernel3
+      # --------------------------------------------------
+      - name: Configure Specter-quantum AnyKernel3
         if: success() && inputs.build_zip
         shell: bash
         run: |
           set -euo pipefail
 
-          cp "$OUT_DIR/arch/arm64/boot/Image" \
-            "$GITHUB_WORKSPACE/AnyKernel3/Image"
+          AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
 
-          echo "Kernel: pray-for-silva"
-          echo "Version: 5.10.275"
-          echo "Device assertions: none added"
+          cp "$GITHUB_WORKSPACE/output/Image" "$AK3_DIR/Image"
 
-      - name: Package pray-for-silva ZIP
+          cd "$AK3_DIR"
+
+          cat > anykernel.sh <<'AK3EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+
+          properties() { '
+          kernel.string=Specter-quantum Android 12 GKI 5.10.275
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          ui_print ' ';
+          ui_print '-----------------------------------------------';
+          ui_print '       SPECTER-QUANTUM';
+          ui_print '       ANDROID 12 | GKI 5.10.275';
+          ui_print '       VANILLA KERNEL';
+          ui_print '-----------------------------------------------';
+          ui_print ' ';
+
+          split_boot;
+          flash_boot;
+
+          ui_print ' ';
+          ui_print '       SPECTER-QUANTUM';
+          ui_print '       KERNEL FLASH SUCCESSFUL';
+          ui_print ' ';
+          AK3EOF
+
+          echo "Universal AnyKernel3 configured."
+          cat anykernel.sh
+
+      # --------------------------------------------------
+      # 14. Package Universal ZIP
+      # --------------------------------------------------
+      - name: Package Specter-quantum Universal ZIP
         if: success() && inputs.build_zip
         shell: bash
         run: |
@@ -259,22 +509,66 @@ jobs:
 
           cd "$GITHUB_WORKSPACE/AnyKernel3"
 
-          zip -r9 \
-            "$GITHUB_WORKSPACE/output/pray-for-silva-GKI-5.10.275-Universal.zip" \
-            . \
-            -x ".git/*" \
-            -x ".git"
+          ZIP_NAME="Specter-quantum-Universal-Android12-GKI-5.10.275.zip"
 
-          test -s "$GITHUB_WORKSPACE/output/pray-for-silva-GKI-5.10.275-Universal.zip"
+          zip -r9 "$GITHUB_WORKSPACE/output/$ZIP_NAME" . \
+            -x '.git/*' \
+            -x '.git' \
+            -x '*.md'
 
-      - name: Upload Kernel Artifacts
+          test -s "$GITHUB_WORKSPACE/output/$ZIP_NAME"
+
+          echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+
+          ls -lh "$GITHUB_WORKSPACE/output/$ZIP_NAME"
+
+      # --------------------------------------------------
+      # 15. Upload Universal ZIP
+      # --------------------------------------------------
+      - name: Upload Specter-quantum Universal ZIP
+        if: success() && inputs.build_zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: Specter-quantum-Universal-GKI-5.10.275
+          path: output/Specter-quantum-Universal-Android12-GKI-5.10.275.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 16. Upload Kernel Image
+      # --------------------------------------------------
+      - name: Upload Specter-quantum Kernel Image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Specter-quantum-Kernel-Image
+          path: output/Image
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 17. Upload Kernel Config
+      # --------------------------------------------------
+      - name: Upload Specter-quantum Kernel Config
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pray-for-silva-Android12-GKI-5.10.275
-          path: |
-            output/
-            build.log
-          if-no-files-found: warn
-          compression-level: 6
+          name: Specter-quantum-Kernel-Config
+          path: output/kernel.config
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 18. Upload Build Log
+      # --------------------------------------------------
+      - name: Upload Specter-quantum Build Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Specter-quantum-Build-Log
+          path: build.log
+          if-no-files-found: ignore
+          compression-level: 0
           retention-days: 14
