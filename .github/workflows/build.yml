@@ -139,6 +139,7 @@ jobs:
             curl \
             flex \
             git \
+            jq \
             libelf-dev \
             libssl-dev \
             lld \
@@ -253,6 +254,12 @@ jobs:
 
           CONFIG="$OUT_DIR/.config"
 
+          # No custom LOCALVERSION suffix
+          ./scripts/config --file "$CONFIG" \
+            --set-str LOCALVERSION "" \
+            --disable LOCALVERSION_AUTO
+
+          # Disable KernelSU and SUSFS
           ./scripts/config --file "$CONFIG" \
             --disable KSU \
             --disable KSU_MANUAL_HOOK \
@@ -318,7 +325,7 @@ jobs:
           echo "===== FINAL CONFIG ====="
 
           grep -E \
-            'CONFIG_LTO_|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU=|CONFIG_KSU_SUSFS=' \
+            'CONFIG_LOCALVERSION=|CONFIG_LTO_|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KSU=|CONFIG_KSU_SUSFS=' \
             "$CONFIG" || true
 
           if grep -qE '^CONFIG_(KSU|KSU_SUSFS)=' "$CONFIG"; then
@@ -393,10 +400,8 @@ jobs:
           cp "$IMAGE" "$GITHUB_WORKSPACE/output/Image"
           cp "$OUT_DIR/.config" "$GITHUB_WORKSPACE/output/kernel.config"
 
-          echo "===== IMAGE ====="
           ls -lh "$GITHUB_WORKSPACE/output/Image"
 
-          echo "===== MODULES ====="
           find "$OUT_DIR" -type f -name '*.ko' -print | head -50 || true
 
       # --------------------------------------------------
@@ -455,9 +460,9 @@ jobs:
 
           ui_print ' ';
           ui_print '-----------------------------------------------';
-          ui_print '             SPECTERxANYAA';
+          ui_print '              SPECTERxANYAA';
           ui_print '       ANDROID 12 | GKI 5.10.275';
-          ui_print '             VANILLA KERNEL';
+          ui_print '              VANILLA KERNEL';
           ui_print '-----------------------------------------------';
           ui_print ' ';
 
@@ -469,10 +474,8 @@ jobs:
           ui_print ' ';
           AK3EOF
 
-          echo "AnyKernel3 configured."
-
       # --------------------------------------------------
-      # 14. Package ZIP
+      # 14. Package Universal ZIP
       # --------------------------------------------------
       - name: Package SpecterxAnyaa Universal ZIP
         if: success() && inputs.build_zip
@@ -524,7 +527,27 @@ jobs:
           cat "$GITHUB_WORKSPACE/output/changelog.txt"
 
       # --------------------------------------------------
-      # 16. Upload Telegram
+      # 16. Verify Telegram Secret
+      # --------------------------------------------------
+      - name: Check Telegram Configuration
+        if: success() && inputs.build_zip && inputs.telegram_upload
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+            echo "::error::TELEGRAM_BOT_TOKEN is empty or unavailable."
+            echo "::error::Add it in Settings > Secrets and variables > Actions."
+            echo "::error::Repository: yannnz34u-maker/anya-kernel5.10android12"
+            exit 1
+          fi
+
+          echo "Telegram secret detected."
+
+      # --------------------------------------------------
+      # 17. Upload to Telegram
       # --------------------------------------------------
       - name: Upload to Telegram Channel
         if: success() && inputs.build_zip && inputs.telegram_upload
@@ -538,31 +561,63 @@ jobs:
           CHANGELOG="$GITHUB_WORKSPACE/output/changelog.txt"
           CHAT_ID="@yannz34u"
 
-          if [[ -z "$TELEGRAM_BOT_TOKEN" ]]; then
-            echo "::error::TELEGRAM_BOT_TOKEN secret is missing"
-            exit 1
-          fi
-
           test -s "$ZIP"
           test -s "$CHANGELOG"
 
-          curl -fSs --retry 3 \
-            -X POST \
-            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            --form-string "chat_id=${CHAT_ID}" \
-            --form-string "text=$(cat "$CHANGELOG")"
+          # Telegram Bot API currently limits sendDocument uploads.
+          ZIP_SIZE=$(stat -c%s "$ZIP")
+          MAX_SIZE=$((50 * 1024 * 1024))
 
-          curl -fSs --retry 3 \
-            -X POST \
-            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
-            -F "chat_id=${CHAT_ID}" \
-            -F "document=@${ZIP}" \
-            -F "caption=SpecterxAnyaa | Android 12 GKI 5.10.275 | VANILLA"
+          if (( ZIP_SIZE > MAX_SIZE )); then
+            echo "::error::ZIP exceeds Telegram Bot API 50 MB upload limit."
+            exit 1
+          fi
 
-          echo "Telegram upload completed."
+          API="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
+
+          # Send changelog
+          HTTP_CODE=$(curl -sS \
+            -o "$RUNNER_TEMP/telegram-message.json" \
+            -w "%{http_code}" \
+            --retry 3 \
+            -X POST \
+            "$API/sendMessage" \
+            --form-string "chat_id=$CHAT_ID" \
+            --form-string "text=$(cat "$CHANGELOG")")
+
+          if [[ "$HTTP_CODE" != "200" ]] || \
+             ! jq -e '.ok == true' "$RUNNER_TEMP/telegram-message.json" >/dev/null; then
+            echo "::error::Telegram sendMessage failed."
+            jq -r '.description // "Unknown Telegram API error"' \
+              "$RUNNER_TEMP/telegram-message.json" || true
+            exit 1
+          fi
+
+          echo "Changelog sent."
+
+          # Send kernel ZIP
+          HTTP_CODE=$(curl -sS \
+            -o "$RUNNER_TEMP/telegram-document.json" \
+            -w "%{http_code}" \
+            --retry 3 \
+            -X POST \
+            "$API/sendDocument" \
+            -F "chat_id=$CHAT_ID" \
+            -F "document=@$ZIP" \
+            -F "caption=SpecterxAnyaa | Android 12 GKI 5.10.275 | VANILLA")
+
+          if [[ "$HTTP_CODE" != "200" ]] || \
+             ! jq -e '.ok == true' "$RUNNER_TEMP/telegram-document.json" >/dev/null; then
+            echo "::error::Telegram sendDocument failed."
+            jq -r '.description // "Unknown Telegram API error"' \
+              "$RUNNER_TEMP/telegram-document.json" || true
+            exit 1
+          fi
+
+          echo "SpecterxAnyaa ZIP uploaded successfully."
 
       # --------------------------------------------------
-      # 17. Upload Universal ZIP Artifact
+      # 18. Upload Universal ZIP Artifact
       # --------------------------------------------------
       - name: Upload Universal ZIP
         if: success() && inputs.build_zip
@@ -575,7 +630,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 18. Upload Kernel Image
+      # 19. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         if: success()
@@ -588,7 +643,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 19. Upload Kernel Config
+      # 20. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         if: always()
@@ -600,7 +655,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 20. Upload Build Log
+      # 21. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
@@ -613,7 +668,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 21. Upload Changelog Artifact
+      # 22. Upload Changelog
       # --------------------------------------------------
       - name: Upload Changelog
         if: success()
