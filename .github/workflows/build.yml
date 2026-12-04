@@ -1,4 +1,4 @@
-name: SpecterxAnyaa-stable - Android 12 GKI 5.10.275 (SukiSU Nova)
+name: SpecterxAnyaa-stable - Android 12 GKI 5.10.276 (SukiSU Nova)
 
 on:
   workflow_dispatch:
@@ -13,6 +13,15 @@ on:
           - "6"
           - "8"
 
+      clang_version:
+        description: "AOSP Clang toolchain"
+        type: choice
+        default: "clang-r522817"
+        options:
+          - "clang-r510928"
+          - "clang-r522817"
+          - "clang-r530567"
+
       ksu_ref:
         description: "SukiSU Nova tag/commit (kosongkan = latest main)"
         type: string
@@ -20,11 +29,6 @@ on:
 
       build_zip:
         description: "Build AnyKernel3 Universal ZIP"
-        type: boolean
-        default: true
-
-      telegram_upload:
-        description: "Upload ZIP and changelog to Telegram"
         type: boolean
         default: true
 
@@ -37,7 +41,7 @@ concurrency:
 
 jobs:
   build:
-    name: SpecterxAnyaa-stable Android 12 GKI 5.10
+    name: SpecterxAnyaa-stable Android 12 GKI 5.10.276
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -45,15 +49,15 @@ jobs:
       KERNEL_NAME: SpecterxAnyaa-stable
       KERNEL_SLUG: yannnz34u-maker/anya-kernel5.10android12
       KERNEL_BRANCH: main
-      KERNEL_VERSION: "5.10.275"
+      KERNEL_VERSION: "5.10.276"
 
       # SukiSU Nova (root manager)
       KSU_REPO: SukiSU-Nova/SukiSU-Nova
       KSU_BRANCH: main
       KSU_REF: ${{ inputs.ksu_ref }}
 
-      CLANG_VERSION: clang-r416183b
-      CLANG_BRANCH: android12-release
+      CLANG_VERSION: ${{ inputs.clang_version }}
+      CLANG_BRANCH: main
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: SpecterxAnyaa-stable
@@ -61,7 +65,7 @@ jobs:
       CROSS_COMPILE: aarch64-linux-gnu-
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
 
-      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.275.zip
+      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.276.zip
 
     steps:
       # --------------------------------------------------
@@ -130,7 +134,7 @@ jobs:
           echo "Required: $KERNEL_VERSION"
 
           if [[ "$KERNEL_VER" != "$KERNEL_VERSION" ]]; then
-            echo "::error::Kernel version mismatch"
+            echo "::error::Kernel version mismatch (expected $KERNEL_VERSION, got $KERNEL_VER)"
             exit 1
           fi
 
@@ -171,7 +175,6 @@ jobs:
 
       # --------------------------------------------------
       # 5. Integrate SukiSU Nova
-      # (sama seperti setup.sh: clone, symlink ke drivers/, daftar ke Makefile + Kconfig)
       # --------------------------------------------------
       - name: Integrate SukiSU Nova
         shell: bash
@@ -183,7 +186,6 @@ jobs:
           KSU_DIR="$KERNEL_DIR/KernelSU"
           rm -rf "$KSU_DIR" drivers/kernelsu
 
-          # Full clone (bukan shallow) supaya version code dihitung benar dari jumlah commit
           git clone --branch "$KSU_BRANCH" \
             "https://github.com/$KSU_REPO.git" "$KSU_DIR"
 
@@ -216,25 +218,32 @@ jobs:
           echo "SukiSU Nova: $KSU_REPO @ $KSU_COMMIT (commits: $KSU_COUNT)"
 
       # --------------------------------------------------
-      # 6. Download AOSP Clang
+      # 6. Prepare AOSP Clang (Source Prebuilt / AOSP Archive)
       # --------------------------------------------------
-      - name: Download AOSP Clang 12
+      - name: Setup AOSP Clang
         shell: bash
         run: |
           set -euo pipefail
 
-          TOOLCHAIN_DIR="$RUNNER_TEMP/toolchains/$CLANG_VERSION"
+          SRC_ROOT="$GITHUB_WORKSPACE/kernel-source"
+          FOUND_CLANG_BIN="$(find "$SRC_ROOT" -maxdepth 5 -type f -path "*/bin/clang" 2>/dev/null | head -n 1 || true)"
 
-          mkdir -p "$TOOLCHAIN_DIR"
+          if [[ -n "$FOUND_CLANG_BIN" ]]; then
+            TOOLCHAIN_DIR="$(cd "$(dirname "$FOUND_CLANG_BIN")/.." && pwd)"
+            echo "Using prebuilt clang from kernel source: $TOOLCHAIN_DIR"
+          else
+            TOOLCHAIN_DIR="$RUNNER_TEMP/toolchains/$CLANG_VERSION"
+            mkdir -p "$TOOLCHAIN_DIR"
 
-          CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
+            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
 
-          curl -fL --retry 5 \
-            "$CLANG_URL" \
-            -o "$RUNNER_TEMP/clang.tar.gz"
+            curl -fL --retry 5 \
+              "$CLANG_URL" \
+              -o "$RUNNER_TEMP/clang.tar.gz"
 
-          tar -xzf "$RUNNER_TEMP/clang.tar.gz" \
-            -C "$TOOLCHAIN_DIR"
+            tar -xzf "$RUNNER_TEMP/clang.tar.gz" \
+              -C "$TOOLCHAIN_DIR"
+          fi
 
           test -x "$TOOLCHAIN_DIR/bin/clang"
 
@@ -255,8 +264,6 @@ jobs:
           command -v clang
           command -v ld.lld
 
-          clang --version | grep -q "clang version 12"
-
       # --------------------------------------------------
       # 8. Prepare Build Environment
       # --------------------------------------------------
@@ -272,9 +279,12 @@ jobs:
           rm -f localversion localversion.*
           : > .scmversion
 
+          CLANG_ACTUAL_VER="$(clang --version | head -n 1)"
+          echo "CLANG_ACTUAL_VER=$CLANG_ACTUAL_VER" >> "$GITHUB_ENV"
+
           echo "Kernel: $KERNEL_VERSION"
           echo "Name: $KERNEL_NAME"
-          echo "Compiler: $CLANG_VERSION"
+          echo "Compiler: $CLANG_ACTUAL_VER"
           echo "Root: SukiSU Nova @ $KSU_COMMIT"
           echo "Output: $OUT_DIR"
 
@@ -314,14 +324,10 @@ jobs:
 
           CONFIG="$OUT_DIR/.config"
 
-          # LOCALVERSION dikosongkan supaya uname -r tetap standar GKI
-          # (vermagic vendor module tidak mismatch)
           ./scripts/config --file "$CONFIG" \
             --set-str LOCALVERSION "" \
             --disable LOCALVERSION_AUTO
 
-          # SukiSU Nova (branch main = hook via kprobes)
-          # KSU depends on KPROBES && EXT4_FS
           ./scripts/config --file "$CONFIG" \
             --enable KPROBES \
             --enable KPROBE_EVENTS \
@@ -330,7 +336,6 @@ jobs:
             --disable KSU_DEBUG \
             --disable KSU_SUSFS
 
-          # Performance optimization
           if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig init/Kconfig; then
             ./scripts/config --file "$CONFIG" \
@@ -338,7 +343,6 @@ jobs:
               --disable CC_OPTIMIZE_FOR_SIZE
           fi
 
-          # ThinLTO if supported
           if grep -Rqs '^config LTO_CLANG_THIN' \
             arch/Kconfig init/Kconfig; then
             ./scripts/config --file "$CONFIG" \
@@ -349,7 +353,6 @@ jobs:
               --disable LTO_NONE
           fi
 
-          # Stack protection
           if grep -Rqs '^config STACKPROTECTOR_STRONG' \
             security/Kconfig arch/Kconfig; then
             ./scripts/config --file "$CONFIG" \
@@ -357,7 +360,6 @@ jobs:
               --enable STACKPROTECTOR_STRONG
           fi
 
-          # BBR
           if grep -q '^config TCP_CONG_BBR' net/ipv4/Kconfig; then
             ./scripts/config --file "$CONFIG" \
               --enable TCP_CONG_ADVANCED \
@@ -380,8 +382,6 @@ jobs:
             'CONFIG_LOCALVERSION=|CONFIG_LTO_|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KPROBES=|CONFIG_KPROBE_EVENTS=|CONFIG_EXT4_FS=|CONFIG_KSU' \
             "$CONFIG" || true
 
-          # olddefconfig diam-diam membuang KSU kalau dependency-nya tidak terpenuhi,
-          # jadi dicek eksplisit di sini
           if ! grep -q '^CONFIG_KSU=y' "$CONFIG"; then
             echo "::error::CONFIG_KSU=y tidak aktif setelah olddefconfig (cek KPROBES/EXT4_FS atau Kconfig Nova)"
             exit 1
@@ -408,7 +408,7 @@ jobs:
 
           echo "Kernel: $KERNEL_VERSION"
           echo "Name: $KERNEL_NAME"
-          echo "Compiler: $CLANG_VERSION"
+          echo "Compiler: $CLANG_ACTUAL_VER"
           echo "Jobs: ${{ inputs.build_jobs }}"
 
           set +e
@@ -494,7 +494,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
 
           properties() { '
-          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.275 (SukiSU Nova)
+          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.276 (SukiSU Nova)
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -520,7 +520,7 @@ jobs:
           ui_print ' ';
           ui_print '-----------------------------------------------';
           ui_print '           SPECTERxANYAA-STABLE';
-          ui_print '       ANDROID 12 | GKI 5.10.275';
+          ui_print '       ANDROID 12 | GKI 5.10.276';
           ui_print '            ROOT: SUKISU NOVA';
           ui_print '-----------------------------------------------';
           ui_print ' ';
@@ -566,9 +566,9 @@ jobs:
 
           {
             echo "SPECTERxANYAA-STABLE"
-            echo "Android 12 | GKI 5.10.275"
+            echo "Android 12 | GKI 5.10.276"
             echo "Root: SukiSU Nova ($KSU_COMMIT)"
-            echo "Compiler: $CLANG_VERSION"
+            echo "Compiler: $CLANG_ACTUAL_VER"
             echo "Build: $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo
             echo "CHANGELOG:"
@@ -582,110 +582,20 @@ jobs:
           cat "$GITHUB_WORKSPACE/output/changelog.txt"
 
       # --------------------------------------------------
-      # 17. Verify Telegram Secret
-      # --------------------------------------------------
-      - name: Check Telegram Configuration
-        if: success() && inputs.build_zip && inputs.telegram_upload
-        shell: bash
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
-            echo "::error::TELEGRAM_BOT_TOKEN is empty or unavailable."
-            echo "::error::Add it in Settings > Secrets and variables > Actions."
-            echo "::error::Repository: yannnz34u-maker/anya-kernel5.10android12"
-            exit 1
-          fi
-
-          echo "Telegram secret detected."
-
-      # --------------------------------------------------
-      # 18. Upload to Telegram
-      # --------------------------------------------------
-      - name: Upload to Telegram Channel
-        if: success() && inputs.build_zip && inputs.telegram_upload
-        shell: bash
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          ZIP="$GITHUB_WORKSPACE/output/$ZIP_NAME"
-          CHANGELOG="$GITHUB_WORKSPACE/output/changelog.txt"
-          CHAT_ID="@yannz34u"
-
-          test -s "$ZIP"
-          test -s "$CHANGELOG"
-
-          # Telegram Bot API currently limits sendDocument uploads.
-          ZIP_SIZE=$(stat -c%s "$ZIP")
-          MAX_SIZE=$((50 * 1024 * 1024))
-
-          if (( ZIP_SIZE > MAX_SIZE )); then
-            echo "::error::ZIP exceeds Telegram Bot API 50 MB upload limit."
-            exit 1
-          fi
-
-          API="https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}"
-
-          # Send changelog
-          HTTP_CODE=$(curl -sS \
-            -o "$RUNNER_TEMP/telegram-message.json" \
-            -w "%{http_code}" \
-            --retry 3 \
-            -X POST \
-            "$API/sendMessage" \
-            --form-string "chat_id=$CHAT_ID" \
-            --form-string "text=$(cat "$CHANGELOG")")
-
-          if [[ "$HTTP_CODE" != "200" ]] || \
-             ! jq -e '.ok == true' "$RUNNER_TEMP/telegram-message.json" >/dev/null; then
-            echo "::error::Telegram sendMessage failed."
-            jq -r '.description // "Unknown Telegram API error"' \
-              "$RUNNER_TEMP/telegram-message.json" || true
-            exit 1
-          fi
-
-          echo "Changelog sent."
-
-          # Send kernel ZIP
-          HTTP_CODE=$(curl -sS \
-            -o "$RUNNER_TEMP/telegram-document.json" \
-            -w "%{http_code}" \
-            --retry 3 \
-            -X POST \
-            "$API/sendDocument" \
-            -F "chat_id=$CHAT_ID" \
-            -F "document=@$ZIP" \
-            -F "caption=SpecterxAnyaa-stable | Android 12 GKI 5.10.275 | SukiSU Nova")
-
-          if [[ "$HTTP_CODE" != "200" ]] || \
-             ! jq -e '.ok == true' "$RUNNER_TEMP/telegram-document.json" >/dev/null; then
-            echo "::error::Telegram sendDocument failed."
-            jq -r '.description // "Unknown Telegram API error"' \
-              "$RUNNER_TEMP/telegram-document.json" || true
-            exit 1
-          fi
-
-          echo "SpecterxAnyaa-stable ZIP uploaded successfully."
-
-      # --------------------------------------------------
-      # 19. Upload Universal ZIP Artifact
+      # 17. Upload Universal ZIP Artifact
       # --------------------------------------------------
       - name: Upload Universal ZIP
         if: success() && inputs.build_zip
         uses: actions/upload-artifact@v4
         with:
-          name: SpecterxAnyaa-stable-Universal-GKI-5.10.275
+          name: SpecterxAnyaa-stable-Universal-GKI-5.10.276
           path: output/${{ env.ZIP_NAME }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
       # --------------------------------------------------
-      # 20. Upload Kernel Image
+      # 18. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         if: success()
@@ -698,7 +608,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 21. Upload Kernel Config
+      # 19. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         if: always()
@@ -710,7 +620,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 22. Upload Build Log
+      # 20. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
@@ -723,7 +633,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 23. Upload Changelog
+      # 21. Upload Changelog
       # --------------------------------------------------
       - name: Upload Changelog
         if: success()
