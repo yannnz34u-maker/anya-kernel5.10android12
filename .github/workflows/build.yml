@@ -49,9 +49,11 @@ on:
 permissions:
   contents: read
 
+# Jangan auto-cancel run yang sedang jalan kalau ada run baru
+# (sebelumnya cancel-in-progress: true bikin build ke-cancel: "The operation was canceled")
 concurrency:
   group: specterxanyaa-stable-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
