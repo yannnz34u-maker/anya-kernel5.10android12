@@ -318,36 +318,50 @@ jobs:
               echo "Rilis GitHub untuk $REV tidak tersedia / gagal, coba googlesource"
             fi
 
-            # Sumber 2: googlesource (sparse clone)
+            # Sumber 2: googlesource - cari sendiri di SEMUA branch
             if [[ "$OK" -ne 1 ]]; then
               rm -rf "$DEST"
               mkdir -p "$DEST"
 
               REPO_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
               CLONE_DIR="$RUNNER_TEMP/clang-repo"
+              rm -rf "$CLONE_DIR"
 
-              for BR in "$CLANG_BRANCH" master-kernel-build-2023 master-kernel-build-2022 master-kernel-build-2021; do
-                echo ">>> Branch: $BR"
-                rm -rf "$CLONE_DIR"
+              # ujung semua branch (depth=1), tanpa blob -> ringan
+              git clone --depth=1 --no-single-branch --filter=blob:none --no-checkout \
+                "$REPO_URL" "$CLONE_DIR"
 
-                if ! git clone --depth=1 --filter=blob:none --no-checkout \
-                     --branch "$BR" "$REPO_URL" "$CLONE_DIR"; then
-                  echo "Branch $BR tidak bisa di-clone, lanjut"
-                  continue
-                fi
+              # main dicek dulu, sisanya urut nama
+              ORDERED="$({
+                echo origin/main
+                git -C "$CLONE_DIR" for-each-ref --format='%(refname:short)' refs/remotes/origin \
+                  | grep -v '/HEAD$' | sort -r
+              } | awk '!seen[$0]++')"
 
-                if git -C "$CLONE_DIR" ls-tree --name-only HEAD | grep -qx "$CLANG_VERSION"; then
-                  git -C "$CLONE_DIR" sparse-checkout init --cone
-                  git -C "$CLONE_DIR" sparse-checkout set "$CLANG_VERSION"
-                  git -C "$CLONE_DIR" checkout
-                  cp -a "$CLONE_DIR/$CLANG_VERSION/." "$DEST/"
-                  OK=1
+              FOUND_REF=""
+              ALL_CLANGS=""
+
+              while read -r REF; do
+                [[ -z "$REF" ]] && continue
+                TREE="$(git -C "$CLONE_DIR" ls-tree --name-only "$REF" 2>/dev/null || true)"
+                ALL_CLANGS+="$(grep '^clang-r' <<<"$TREE" || true)"$'\n'
+                if grep -qx "$CLANG_VERSION" <<<"$TREE"; then
+                  FOUND_REF="$REF"
                   break
-                else
-                  echo "$CLANG_VERSION tidak ada di branch $BR. Yang tersedia:"
-                  git -C "$CLONE_DIR" ls-tree --name-only HEAD | grep '^clang-r' || true
                 fi
-              done
+              done <<<"$ORDERED"
+
+              if [[ -n "$FOUND_REF" ]]; then
+                echo ">>> $CLANG_VERSION ditemukan di $FOUND_REF"
+                git -C "$CLONE_DIR" sparse-checkout init --cone
+                git -C "$CLONE_DIR" sparse-checkout set "$CLANG_VERSION"
+                git -C "$CLONE_DIR" checkout --detach "$FOUND_REF"
+                cp -a "$CLONE_DIR/$CLANG_VERSION/." "$DEST/"
+                OK=1
+              else
+                echo "$CLANG_VERSION tidak ada di branch manapun. Clang yang tersedia:"
+                sort -u <<<"$ALL_CLANGS" | sed '/^$/d' || true
+              fi
             fi
 
             if [[ "$OK" -ne 1 ]]; then
