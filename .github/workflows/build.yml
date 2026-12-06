@@ -13,8 +13,16 @@ on:
           - "6"
           - "8"
 
+      clang_source:
+        description: "Sumber clang"
+        type: choice
+        default: "aosp"
+        options:
+          - "aosp"
+          - "neutron"
+
       clang_version:
-        description: "AOSP Clang toolchain"
+        description: "AOSP Clang (r614150 = Clang 23.0.1) - dipakai kalau sumber = aosp"
         type: choice
         default: "clang-r522817"
         options:
@@ -22,6 +30,11 @@ on:
           - "clang-r522817"
           - "clang-r530567"
           - "clang-r614150"
+
+      neutron_tag:
+        description: "Neutron Clang release tag - dipakai kalau sumber = neutron"
+        type: string
+        default: "06092026"
 
       ksu_ref:
         description: "SukiSU Nova tag/commit (kosongkan = latest main)"
@@ -57,8 +70,11 @@ jobs:
       KSU_BRANCH: main
       KSU_REF: ${{ inputs.ksu_ref }}
 
+      # Clang
+      CLANG_SOURCE: ${{ inputs.clang_source }}
       CLANG_VERSION: ${{ inputs.clang_version }}
       CLANG_BRANCH: main
+      NEUTRON_TAG: ${{ inputs.neutron_tag }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannz34u's 
@@ -219,42 +235,148 @@ jobs:
           echo "SukiSU Nova: $KSU_REPO @ $KSU_COMMIT (commits: $KSU_COUNT)"
 
       # --------------------------------------------------
-      # 6. Prepare AOSP Clang (Source Prebuilt / AOSP Archive)
+      # 6. Setup Clang (AOSP prebuilt / Neutron Clang)
+      #
+      # aosp    : 1) rilis GitHub Neebe3289/aosp-clang (ada r614150 = Clang 23.0.1)
+      #           2) fallback sparse clone googlesource prebuilts/clang
+      # neutron : rilis Neutron-Toolchains/clang-build-catalogue (tag = neutron_tag)
       # --------------------------------------------------
-      - name: Setup AOSP Clang
+      - name: Setup Clang
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          SRC_ROOT="$GITHUB_WORKSPACE/kernel-source"
-          FOUND_CLANG_BIN="$(find "$SRC_ROOT" -maxdepth 5 -type f -path "*/bin/clang" 2>/dev/null | head -n 1 || true)"
+          DEST="$RUNNER_TEMP/toolchains/clang"
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
 
-          if [[ -n "$FOUND_CLANG_BIN" ]]; then
-            TOOLCHAIN_DIR="$(cd "$(dirname "$FOUND_CLANG_BIN")/.." && pwd)"
-            echo "Using prebuilt clang from kernel source: $TOOLCHAIN_DIR"
+          ASSET_RE='\.(tar\.zst|tar\.gz|tgz|tar\.xz|zip)$'
+
+          gh_api() {
+            curl -fsSL --retry 5 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$1"
+          }
+
+          extract() {
+            local url="$1"
+            echo "Download: $url"
+            case "$url" in
+              *.tar.zst)
+                curl -fL --retry 5 "$url" | zstd -dc | tar -x -C "$DEST" ;;
+              *.tar.gz|*.tgz)
+                curl -fL --retry 5 "$url" | tar -xz -C "$DEST" ;;
+              *.tar.xz)
+                curl -fL --retry 5 "$url" | tar -xJ -C "$DEST" ;;
+              *.zip)
+                curl -fL --retry 5 "$url" -o "$RUNNER_TEMP/clang.zip"
+                unzip -q "$RUNNER_TEMP/clang.zip" -d "$DEST" ;;
+              *)
+                echo "Format arsip tidak dikenal: $url"
+                return 1 ;;
+            esac
+          }
+
+          if [[ "$CLANG_SOURCE" == "neutron" ]]; then
+            echo ">>> Neutron Clang, tag $NEUTRON_TAG"
+
+            JSON="$(gh_api "https://api.github.com/repos/Neutron-Toolchains/clang-build-catalogue/releases/tags/$NEUTRON_TAG")"
+
+            URL="$(jq -r --arg re "$ASSET_RE" \
+              '[.assets[].browser_download_url | select(test($re))][0] // empty' \
+              <<<"$JSON")"
+
+            if [[ -z "$URL" ]]; then
+              echo "Aset di release $NEUTRON_TAG:"
+              jq -r '.assets[].name' <<<"$JSON" || true
+              echo "::error::Tidak ada arsip clang di release Neutron $NEUTRON_TAG"
+              exit 1
+            fi
+
+            extract "$URL"
+
           else
-            TOOLCHAIN_DIR="$RUNNER_TEMP/toolchains/$CLANG_VERSION"
-            mkdir -p "$TOOLCHAIN_DIR"
+            REV="${CLANG_VERSION#clang-}"
+            echo ">>> AOSP Clang $CLANG_VERSION"
+            OK=0
 
-            CLANG_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$CLANG_BRANCH/$CLANG_VERSION.tar.gz"
+            # Sumber 1: rilis GitHub Neebe3289/aosp-clang
+            JSON="$(gh_api "https://api.github.com/repos/Neebe3289/aosp-clang/releases?per_page=50" || true)"
+            URL=""
+            if [[ -n "$JSON" ]]; then
+              URL="$(jq -r --arg rev "$REV" --arg re "$ASSET_RE" \
+                '[.[] | select(((.tag_name // "") + " " + (.name // "")) | contains($rev)) | .assets[].browser_download_url | select(test($re))][0] // empty' \
+                <<<"$JSON" || true)"
+            fi
 
-            curl -fL --retry 5 \
-              "$CLANG_URL" \
-              -o "$RUNNER_TEMP/clang.tar.gz"
+            if [[ -n "$URL" ]] && extract "$URL"; then
+              OK=1
+            else
+              echo "Rilis GitHub untuk $REV tidak tersedia / gagal, coba googlesource"
+            fi
 
-            tar -xzf "$RUNNER_TEMP/clang.tar.gz" \
-              -C "$TOOLCHAIN_DIR"
+            # Sumber 2: googlesource (sparse clone)
+            if [[ "$OK" -ne 1 ]]; then
+              rm -rf "$DEST"
+              mkdir -p "$DEST"
+
+              REPO_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86"
+              CLONE_DIR="$RUNNER_TEMP/clang-repo"
+
+              for BR in "$CLANG_BRANCH" master-kernel-build-2023 master-kernel-build-2022 master-kernel-build-2021; do
+                echo ">>> Branch: $BR"
+                rm -rf "$CLONE_DIR"
+
+                if ! git clone --depth=1 --filter=blob:none --no-checkout \
+                     --branch "$BR" "$REPO_URL" "$CLONE_DIR"; then
+                  echo "Branch $BR tidak bisa di-clone, lanjut"
+                  continue
+                fi
+
+                if git -C "$CLONE_DIR" ls-tree --name-only HEAD | grep -qx "$CLANG_VERSION"; then
+                  git -C "$CLONE_DIR" sparse-checkout init --cone
+                  git -C "$CLONE_DIR" sparse-checkout set "$CLANG_VERSION"
+                  git -C "$CLONE_DIR" checkout
+                  cp -a "$CLONE_DIR/$CLANG_VERSION/." "$DEST/"
+                  OK=1
+                  break
+                else
+                  echo "$CLANG_VERSION tidak ada di branch $BR. Yang tersedia:"
+                  git -C "$CLONE_DIR" ls-tree --name-only HEAD | grep '^clang-r' || true
+                fi
+              done
+            fi
+
+            if [[ "$OK" -ne 1 ]]; then
+              echo "::error::$CLANG_VERSION tidak ditemukan di sumber manapun"
+              exit 1
+            fi
           fi
 
+          # arsip kadang punya folder pembungkus, cari bin/clang-nya
+          CLANG_BIN="$(find "$DEST" -maxdepth 3 \( -type f -o -type l \) -name clang -path '*/bin/*' | head -n 1)"
+
+          if [[ -z "$CLANG_BIN" ]]; then
+            echo "::error::bin/clang tidak ditemukan setelah extract"
+            ls -la "$DEST"
+            exit 1
+          fi
+
+          TOOLCHAIN_DIR="$(cd "$(dirname "$CLANG_BIN")/.." && pwd)"
           test -x "$TOOLCHAIN_DIR/bin/clang"
 
           echo "TOOLCHAIN_DIR=$TOOLCHAIN_DIR" >> "$GITHUB_ENV"
           echo "$TOOLCHAIN_DIR/bin" >> "$GITHUB_PATH"
 
+          echo "Clang dir: $TOOLCHAIN_DIR"
+
       # --------------------------------------------------
       # 7. Verify Compiler
       # --------------------------------------------------
-      - name: Verify AOSP Clang
+      - name: Verify Clang
         shell: bash
         run: |
           set -euo pipefail
@@ -285,6 +407,7 @@ jobs:
 
           echo "Kernel: $KERNEL_VERSION"
           echo "Name: $KERNEL_NAME"
+          echo "Clang source: $CLANG_SOURCE"
           echo "Compiler: $CLANG_ACTUAL_VER"
           echo "Root: SukiSU Nova @ $KSU_COMMIT"
           echo "Output: $OUT_DIR"
