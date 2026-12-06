@@ -60,7 +60,7 @@ jobs:
       CLANG_BRANCH: main
 
       KBUILD_BUILD_USER: userbuild
-      KBUILD_BUILD_HOST: SpecterxAnyaa-stable
+      KBUILD_BUILD_HOST: yannz34u's 
 
       CROSS_COMPILE: aarch64-linux-gnu-
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
