@@ -21,6 +21,7 @@ on:
           - "clang-r510928"
           - "clang-r522817"
           - "clang-r530567"
+          - "clang-r614150"
 
       ksu_ref:
         description: "SukiSU Nova tag/commit (kosongkan = latest main)"
