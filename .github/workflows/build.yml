@@ -1,4 +1,4 @@
-name: SpecterxAnyaa-stable - Android 12 GKI 5.10.276 (SukiSU Nova)
+name: SpecterxAnyaa-stable - Android 12 GKI 5.10.276 (SukiSU Nova + SUSFS)
 
 on:
   workflow_dispatch:
@@ -41,6 +41,11 @@ on:
         type: string
         default: ""
 
+      susfs_ref:
+        description: "SUSFS tag/commit (kosongkan = latest gki-android12-5.10)"
+        type: string
+        default: ""
+
       build_zip:
         description: "Build AnyKernel3 Universal ZIP"
         type: boolean
@@ -72,6 +77,11 @@ jobs:
       KSU_BRANCH: main
       KSU_REF: ${{ inputs.ksu_ref }}
 
+      # SUSFS official (simonpunk) - branch GKI Android 12 / 5.10
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+      SUSFS_BRANCH: gki-android12-5.10
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+
       # Clang
       CLANG_SOURCE: ${{ inputs.clang_source }}
       CLANG_VERSION: ${{ inputs.clang_version }}
@@ -84,7 +94,7 @@ jobs:
       CROSS_COMPILE: aarch64-linux-gnu-
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
 
-      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.276.zip
+      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.276-SUSFS.zip
 
     steps:
       # --------------------------------------------------
@@ -237,7 +247,91 @@ jobs:
           echo "SukiSU Nova: $KSU_REPO @ $KSU_COMMIT (commits: $KSU_COUNT)"
 
       # --------------------------------------------------
-      # 6. Setup Clang (AOSP prebuilt / Neutron Clang)
+      # 6. Integrate SUSFS (official, simonpunk/susfs4ksu)
+      #
+      # - clone branch gki-android12-5.10 (latest HEAD, atau susfs_ref)
+      # - copy fs/ + include/linux/ milik SUSFS
+      # - apply 50_add_susfs_in_*.patch ke kernel source
+      # - apply 10_enable_susfs_for_ksu.patch ke KernelSU kalau ada
+      #   dan cocok (dry-run dulu; kalau Nova sudah punya SUSFS bawaan
+      #   patch ini di-skip)
+      # --------------------------------------------------
+      - name: Integrate SUSFS
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
+          rm -rf "$SUSFS_DIR"
+
+          git clone --branch "$SUSFS_BRANCH" "$SUSFS_REPO" "$SUSFS_DIR"
+
+          if [[ -n "${SUSFS_REF:-}" ]]; then
+            git -C "$SUSFS_DIR" checkout "$SUSFS_REF"
+          fi
+
+          SUSFS_COMMIT="$(git -C "$SUSFS_DIR" rev-parse --short HEAD)"
+          PATCH_DIR="$SUSFS_DIR/kernel_patches"
+
+          test -d "$PATCH_DIR"
+
+          KPATCH="$(find "$PATCH_DIR" -maxdepth 1 -type f -name '50_add_susfs_in_*.patch' | sort | head -n 1)"
+
+          if [[ -z "$KPATCH" ]]; then
+            echo "Isi kernel_patches:"
+            ls -la "$PATCH_DIR"
+            echo "::error::Patch 50_add_susfs_in_*.patch tidak ditemukan di SUSFS $SUSFS_BRANCH"
+            exit 1
+          fi
+
+          echo "SUSFS: $SUSFS_BRANCH @ $SUSFS_COMMIT"
+          echo "Kernel patch: $(basename "$KPATCH")"
+
+          cd "$KERNEL_DIR"
+
+          # file baru milik SUSFS (fs/susfs.c, include/linux/susfs*.h, dst)
+          if [[ -d "$PATCH_DIR/fs" ]]; then
+            cp -v "$PATCH_DIR"/fs/* fs/
+          fi
+
+          if [[ -d "$PATCH_DIR/include/linux" ]]; then
+            cp -v "$PATCH_DIR"/include/linux/* include/linux/
+          fi
+
+          # patch kernel
+          if ! patch -p1 --forward --no-backup-if-mismatch < "$KPATCH"; then
+            echo "===== HUNK GAGAL (.rej) ====="
+            find . -name '*.rej' -not -path './.git/*' -print -exec cat {} \; || true
+            echo "::error::Patch SUSFS gagal diterapkan ke kernel $KERNEL_VERSION (lihat .rej di atas)"
+            exit 1
+          fi
+
+          # patch sisi KernelSU (opsional)
+          KSU_PATCH="$PATCH_DIR/KernelSU/10_enable_susfs_for_ksu.patch"
+
+          if [[ -f "$KSU_PATCH" ]]; then
+            if patch -p1 --dry-run --forward -d "$KERNEL_DIR/KernelSU" < "$KSU_PATCH" > /dev/null 2>&1; then
+              patch -p1 --forward --no-backup-if-mismatch -d "$KERNEL_DIR/KernelSU" < "$KSU_PATCH"
+              echo "KernelSU side patch: applied"
+            else
+              echo "::warning::10_enable_susfs_for_ksu.patch tidak cocok dengan SukiSU Nova (di-skip, kemungkinan Nova sudah punya integrasi SUSFS sendiri)"
+            fi
+          else
+            echo "KernelSU side patch: tidak ada di branch ini (skip)"
+          fi
+
+          SUSFS_VERSION="$(grep -m1 -E '^#define[[:space:]]+SUSFS_VERSION' include/linux/susfs.h 2>/dev/null | cut -d'"' -f2 || true)"
+          SUSFS_VERSION="${SUSFS_VERSION:-unknown}"
+
+          test -f include/linux/susfs.h
+
+          echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
+          echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
+
+          echo "SUSFS terpasang: $SUSFS_VERSION ($SUSFS_COMMIT)"
+
+      # --------------------------------------------------
+      # 7. Setup Clang (AOSP prebuilt / Neutron Clang)
       #
       # aosp    : 1) rilis GitHub Neebe3289/aosp-clang (ada r614150 = Clang 23.0.1)
       #           2) fallback sparse clone googlesource prebuilts/clang
@@ -390,7 +484,7 @@ jobs:
           echo "Clang dir: $TOOLCHAIN_DIR"
 
       # --------------------------------------------------
-      # 7. Verify Compiler
+      # 8. Verify Compiler
       # --------------------------------------------------
       - name: Verify Clang
         shell: bash
@@ -404,7 +498,7 @@ jobs:
           command -v ld.lld
 
       # --------------------------------------------------
-      # 8. Prepare Build Environment
+      # 9. Prepare Build Environment
       # --------------------------------------------------
       - name: Prepare Build Environment
         shell: bash
@@ -426,10 +520,11 @@ jobs:
           echo "Clang source: $CLANG_SOURCE"
           echo "Compiler: $CLANG_ACTUAL_VER"
           echo "Root: SukiSU Nova @ $KSU_COMMIT"
+          echo "SUSFS: $SUSFS_VERSION @ $SUSFS_COMMIT"
           echo "Output: $OUT_DIR"
 
       # --------------------------------------------------
-      # 9. Configure GKI Defconfig
+      # 10. Configure GKI Defconfig
       # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
@@ -453,7 +548,7 @@ jobs:
           test -f "$OUT_DIR/.config"
 
       # --------------------------------------------------
-      # 10. Configure Kernel (SukiSU Nova)
+      # 11. Configure Kernel (SukiSU Nova + SUSFS)
       # --------------------------------------------------
       - name: Configure SpecterxAnyaa-stable
         shell: bash
@@ -473,8 +568,32 @@ jobs:
             --enable KPROBE_EVENTS \
             --enable EXT4_FS \
             --enable KSU \
-            --disable KSU_DEBUG \
-            --disable KSU_SUSFS
+            --disable KSU_DEBUG
+
+          # SUSFS: aktifkan hanya opsi yang memang ada di Kconfig
+          # (opsi antar versi SUSFS bisa beda, jadi dicek dulu)
+          SUSFS_OPTS="
+            KSU_SUSFS
+            KSU_SUSFS_HAS_MAGIC_MOUNT
+            KSU_SUSFS_SUS_PATH
+            KSU_SUSFS_SUS_MOUNT
+            KSU_SUSFS_SUS_KSTAT
+            KSU_SUSFS_SPOOF_UNAME
+            KSU_SUSFS_ENABLE_LOG
+            KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+            KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+            KSU_SUSFS_OPEN_REDIRECT
+          "
+
+          for OPT in $SUSFS_OPTS; do
+            if grep -Rqs -E "^config ${OPT}[[:space:]]*$" \
+              KernelSU/kernel fs --include='Kconfig*'; then
+              ./scripts/config --file "$CONFIG" --enable "$OPT"
+              echo "enable $OPT"
+            else
+              echo "skip   $OPT (tidak ada di Kconfig)"
+            fi
+          done
 
           if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig init/Kconfig; then
@@ -527,15 +646,15 @@ jobs:
             exit 1
           fi
 
-          if grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG"; then
-            echo "::error::SUSFS aktif tapi patch SUSFS tidak diterapkan"
+          if ! grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG"; then
+            echo "::error::CONFIG_KSU_SUSFS=y tidak aktif setelah olddefconfig (cek patch SUSFS / Kconfig Nova)"
             exit 1
           fi
 
-          echo "SukiSU Nova configuration verified."
+          echo "SukiSU Nova + SUSFS configuration verified."
 
       # --------------------------------------------------
-      # 11. Build Kernel
+      # 12. Build Kernel
       # --------------------------------------------------
       - name: Build SpecterxAnyaa-stable Kernel
         shell: bash
@@ -549,6 +668,7 @@ jobs:
           echo "Kernel: $KERNEL_VERSION"
           echo "Name: $KERNEL_NAME"
           echo "Compiler: $CLANG_ACTUAL_VER"
+          echo "SUSFS: $SUSFS_VERSION ($SUSFS_COMMIT)"
           echo "Jobs: ${{ inputs.build_jobs }}"
 
           set +e
@@ -580,7 +700,7 @@ jobs:
           fi
 
       # --------------------------------------------------
-      # 12. Verify Kernel Output
+      # 13. Verify Kernel Output
       # --------------------------------------------------
       - name: Verify Kernel Output
         shell: bash
@@ -604,7 +724,7 @@ jobs:
           find "$OUT_DIR" -type f -name '*.ko' -print | head -50 || true
 
       # --------------------------------------------------
-      # 13. Checkout AnyKernel3
+      # 14. Checkout AnyKernel3
       # --------------------------------------------------
       - name: Checkout AnyKernel3
         if: success() && inputs.build_zip
@@ -616,7 +736,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 14. Configure AnyKernel3
+      # 15. Configure AnyKernel3
       # --------------------------------------------------
       - name: Configure SpecterxAnyaa-stable AnyKernel3
         if: success() && inputs.build_zip
@@ -634,7 +754,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
 
           properties() { '
-          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.276 (SukiSU Nova)
+          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.276 (SukiSU Nova + SUSFS)
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -661,7 +781,7 @@ jobs:
           ui_print '-----------------------------------------------';
           ui_print '           SPECTERxANYAA-STABLE';
           ui_print '       ANDROID 12 | GKI 5.10.276';
-          ui_print '            ROOT: SUKISU NOVA';
+          ui_print '       ROOT: SUKISU NOVA + SUSFS';
           ui_print '-----------------------------------------------';
           ui_print ' ';
 
@@ -674,7 +794,7 @@ jobs:
           AK3EOF
 
       # --------------------------------------------------
-      # 15. Package Universal ZIP
+      # 16. Package Universal ZIP
       # --------------------------------------------------
       - name: Package SpecterxAnyaa-stable Universal ZIP
         if: success() && inputs.build_zip
@@ -694,7 +814,7 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/output/$ZIP_NAME"
 
       # --------------------------------------------------
-      # 16. Generate Changelog
+      # 17. Generate Changelog
       # --------------------------------------------------
       - name: Generate Build Changelog
         if: success()
@@ -708,6 +828,7 @@ jobs:
             echo "SPECTERxANYAA-STABLE"
             echo "Android 12 | GKI 5.10.276"
             echo "Root: SukiSU Nova ($KSU_COMMIT)"
+            echo "SUSFS: $SUSFS_VERSION ($SUSFS_BRANCH @ $SUSFS_COMMIT)"
             echo "Compiler: $CLANG_ACTUAL_VER"
             echo "Build: $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo
@@ -722,20 +843,20 @@ jobs:
           cat "$GITHUB_WORKSPACE/output/changelog.txt"
 
       # --------------------------------------------------
-      # 17. Upload Universal ZIP Artifact
+      # 18. Upload Universal ZIP Artifact
       # --------------------------------------------------
       - name: Upload Universal ZIP
         if: success() && inputs.build_zip
         uses: actions/upload-artifact@v4
         with:
-          name: SpecterxAnyaa-stable-Universal-GKI-5.10.276
+          name: SpecterxAnyaa-stable-Universal-GKI-5.10.276-SUSFS
           path: output/${{ env.ZIP_NAME }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
       # --------------------------------------------------
-      # 18. Upload Kernel Image
+      # 19. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         if: success()
@@ -748,7 +869,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 19. Upload Kernel Config
+      # 20. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         if: always()
@@ -760,7 +881,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 20. Upload Build Log
+      # 21. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
@@ -773,7 +894,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 21. Upload Changelog
+      # 22. Upload Changelog
       # --------------------------------------------------
       - name: Upload Changelog
         if: success()
