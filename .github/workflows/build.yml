@@ -41,15 +41,10 @@ on:
         type: string
         default: ""
 
-      include_disable_thermal:
-        description: "Sertakan modul Magisk Kreapic Disable Thermal sebagai artifact terpisah (RISIKO OVERHEAT)"
+      disable_thermal:
+        description: "Matikan thermal throttling di kernel (governor passive/active). Shutdown kritis tetap aktif. RISIKO OVERHEAT"
         type: boolean
         default: true
-
-      thermal_ref:
-        description: "Tag/branch Kreapic-Disable-Thermal (default v1.1)"
-        type: string
-        default: "v1.1"
 
       build_zip:
         description: "Build AnyKernel3 Universal ZIP"
@@ -88,9 +83,8 @@ jobs:
       CLANG_BRANCH: main
       NEUTRON_TAG: ${{ inputs.neutron_tag }}
 
-      # Disable thermal (modul Magisk, bukan bagian kernel)
-      THERMAL_REPO: https://github.com/mahisataruna/Kreapic-Disable-Thermal.git
-      THERMAL_REF: ${{ inputs.thermal_ref }}
+      # Disable thermal (patch di kernel)
+      DISABLE_THERMAL: ${{ inputs.disable_thermal }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannz34u's 
@@ -249,6 +243,94 @@ jobs:
           echo "KSU_COUNT=$KSU_COUNT" >> "$GITHUB_ENV"
 
           echo "SukiSU Nova: $KSU_REPO @ $KSU_COMMIT (commits: $KSU_COUNT)"
+
+      # --------------------------------------------------
+      # Disable Thermal (di dalam kernel)
+      #
+      # Padanan kernel dari modul Kreapic Disable Thermal:
+      # governor thermal (step_wise, power_allocator, dll) tidak lagi
+      # menjalankan throttle untuk trip passive/active.
+      # Trip HOT/CRITICAL (shutdown darurat) TIDAK disentuh.
+      #
+      # Catatan: throttling dari driver vendor / daemon thermal
+      # userspace tidak ikut mati lewat patch ini.
+      # --------------------------------------------------
+      - name: Apply Disable Thermal (kernel)
+        if: inputs.disable_thermal
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$KERNEL_DIR"
+
+          python3 - <<'PYTHERM'
+          import re, pathlib, sys
+
+          def die(msg):
+              print("::error::" + msg)
+              sys.exit(1)
+
+          core = pathlib.Path("drivers/thermal/thermal_core.c")
+          kcfg = pathlib.Path("drivers/thermal/Kconfig")
+
+          if not core.is_file() or not kcfg.is_file():
+              die("drivers/thermal/thermal_core.c atau Kconfig tidak ditemukan")
+
+          # ---- 1. thermal_core.c: lewati governor throttle ----
+          s = core.read_text()
+
+          if "CONFIG_THERMAL_DISABLE_THROTTLE" in s:
+              print("thermal_core.c: sudah dipatch, skip")
+          else:
+              if not re.search(r"handle_non_critical_trips\s*\(", s):
+                  die("handle_non_critical_trips() tidak ada di thermal_core.c (struktur kernel beda, perlu patch manual)")
+
+              call_re = re.compile(
+                  r"handle_non_critical_trips\(\s*(\w+)\s*,\s*(\w+)\s*\)\s*;"
+              )
+
+              def wrap(m):
+                  return (
+                      "do {\n"
+                      "\t\tif (!IS_ENABLED(CONFIG_THERMAL_DISABLE_THROTTLE))\n"
+                      "\t\t\thandle_non_critical_trips(%s, %s);\n"
+                      "\t} while (0);" % (m.group(1), m.group(2))
+                  )
+
+              s2, n = call_re.subn(wrap, s)
+              if n == 0:
+                  die("pemanggil handle_non_critical_trips(tz, trip) tidak ditemukan")
+
+              core.write_text(s2)
+              print("thermal_core.c: %d pemanggil dibungkus" % n)
+
+          # ---- 2. Kconfig: simbol CONFIG_THERMAL_DISABLE_THROTTLE ----
+          k = kcfg.read_text()
+
+          if "config THERMAL_DISABLE_THROTTLE" in k:
+              print("Kconfig: simbol sudah ada, skip")
+          else:
+              m = re.search(r"^if THERMAL[ \t]*$", k, re.M)
+              if not m:
+                  die("blok 'if THERMAL' tidak ditemukan di drivers/thermal/Kconfig")
+
+              sym = (
+                  "\nconfig THERMAL_DISABLE_THROTTLE\n"
+                  "\tbool \"Disable thermal governor throttling (passive/active trips)\"\n"
+                  "\tdefault n\n"
+                  "\thelp\n"
+                  "\t  Skip the thermal governor throttle for non-critical trips.\n"
+                  "\t  HOT/CRITICAL trip handling (emergency shutdown) is unchanged.\n"
+                  "\t  Devices can overheat. Use at your own risk.\n"
+              )
+              k = k[:m.end()] + sym + k[m.end():]
+              kcfg.write_text(k)
+              print("Kconfig: simbol THERMAL_DISABLE_THROTTLE ditambahkan")
+          PYTHERM
+
+          grep -n 'THERMAL_DISABLE_THROTTLE' \
+            drivers/thermal/thermal_core.c \
+            drivers/thermal/Kconfig
 
       # --------------------------------------------------
       # 6. Setup Clang (AOSP prebuilt / Neutron Clang)
@@ -490,6 +572,10 @@ jobs:
             --disable KSU_DEBUG \
             --disable KSU_SUSFS
 
+          if [[ "$DISABLE_THERMAL" == "true" ]]; then
+            ./scripts/config --file "$CONFIG" --enable THERMAL_DISABLE_THROTTLE
+          fi
+
           if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig init/Kconfig; then
             ./scripts/config --file "$CONFIG" \
@@ -533,7 +619,7 @@ jobs:
           echo "===== FINAL CONFIG ====="
 
           grep -E \
-            'CONFIG_LOCALVERSION=|CONFIG_LTO_|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KPROBES=|CONFIG_KPROBE_EVENTS=|CONFIG_EXT4_FS=|CONFIG_KSU' \
+            'CONFIG_LOCALVERSION=|CONFIG_LTO_|CONFIG_TCP_CONG_BBR=|CONFIG_DEFAULT_TCP_CONG=|CONFIG_KPROBES=|CONFIG_KPROBE_EVENTS=|CONFIG_EXT4_FS=|CONFIG_THERMAL_DISABLE_THROTTLE=|CONFIG_KSU' \
             "$CONFIG" || true
 
           if ! grep -q '^CONFIG_KSU=y' "$CONFIG"; then
@@ -543,6 +629,12 @@ jobs:
 
           if grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG"; then
             echo "::error::SUSFS aktif tapi patch SUSFS tidak diterapkan"
+            exit 1
+          fi
+
+          if [[ "$DISABLE_THERMAL" == "true" ]] \
+            && ! grep -q '^CONFIG_THERMAL_DISABLE_THROTTLE=y' "$CONFIG"; then
+            echo "::error::CONFIG_THERMAL_DISABLE_THROTTLE=y tidak aktif setelah olddefconfig (cek CONFIG_THERMAL / Kconfig thermal)"
             exit 1
           fi
 
@@ -723,6 +815,9 @@ jobs:
             echo "Android 12 | GKI 5.10.276"
             echo "Root: SukiSU Nova ($KSU_COMMIT)"
             echo "Compiler: $CLANG_ACTUAL_VER"
+            if [[ "$DISABLE_THERMAL" == "true" ]]; then
+              echo "Thermal: governor throttling disabled (critical shutdown tetap aktif)"
+            fi
             echo "Build: $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo
             echo "CHANGELOG:"
@@ -736,47 +831,6 @@ jobs:
           cat "$GITHUB_WORKSPACE/output/changelog.txt"
 
       # --------------------------------------------------
-      # Kreapic Disable Thermal (modul Magisk, artifact terpisah)
-      # Bukan patch kernel: modul ini di-flash lewat Magisk/KernelSU
-      # dan mematikan thermal engine di userspace.
-      # --------------------------------------------------
-      - name: Package Kreapic Disable Thermal Module
-        if: success() && inputs.include_disable_thermal
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          TH_DIR="$RUNNER_TEMP/kreapic-disable-thermal"
-          rm -rf "$TH_DIR"
-
-          if ! git clone --depth 1 --branch "$THERMAL_REF" "$THERMAL_REPO" "$TH_DIR"; then
-            echo "::warning::Ref $THERMAL_REF tidak ditemukan, pakai default branch"
-            rm -rf "$TH_DIR"
-            git clone --depth 1 "$THERMAL_REPO" "$TH_DIR"
-          fi
-
-          test -f "$TH_DIR/module.prop"
-          test -d "$TH_DIR/META-INF"
-
-          TH_VER="$(grep -m1 '^version=' "$TH_DIR/module.prop" | cut -d= -f2 | tr -cd 'A-Za-z0-9._-' || true)"
-          TH_ZIP="$GITHUB_WORKSPACE/output/Kreapic-Disable-Thermal-${TH_VER:-$THERMAL_REF}.zip"
-
-          mkdir -p "$GITHUB_WORKSPACE/output"
-
-          (
-            cd "$TH_DIR"
-            zip -r9 "$TH_ZIP" . \
-              -x '.git/*' \
-              -x '.git' \
-              -x '.github/*'
-          )
-
-          test -s "$TH_ZIP"
-          unzip -l "$TH_ZIP" | head -n 30
-
-          echo "Modul thermal: $TH_ZIP"
-
-      # --------------------------------------------------
       # 17. Upload Universal ZIP Artifact
       # --------------------------------------------------
       - name: Upload Universal ZIP
@@ -785,19 +839,6 @@ jobs:
         with:
           name: SpecterxAnyaa-stable-Universal-GKI-5.10.276
           path: output/${{ env.ZIP_NAME }}
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-      # --------------------------------------------------
-      # Upload Kreapic Disable Thermal Module
-      # --------------------------------------------------
-      - name: Upload Disable Thermal Module
-        if: success() && inputs.include_disable_thermal
-        uses: actions/upload-artifact@v4
-        with:
-          name: Kreapic-Disable-Thermal-Module
-          path: output/Kreapic-Disable-Thermal-*.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
