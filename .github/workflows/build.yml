@@ -41,10 +41,23 @@ on:
         type: string
         default: ""
 
+      susfs_branch:
+        description: "Branch SUSFS (simonpunk/susfs4ksu)"
+        type: choice
+        default: "gki-android12-5.10"
+        options:
+          - "gki-android12-5.10"
+          - "gki-android12-5.10-dev"
+
       susfs_ref:
-        description: "SUSFS tag/commit (kosongkan = latest gki-android12-5.10)"
+        description: "SUSFS tag/commit (kosongkan = latest dari branch di atas)"
         type: string
         default: ""
+
+      allow_partial_susfs:
+        description: "Lanjut build walau sebagian hunk SUSFS gagal (bukan Makefile/Kconfig/header). Fitur terkait mati."
+        type: boolean
+        default: false
 
       build_zip:
         description: "Build AnyKernel3 Universal ZIP"
@@ -79,8 +92,9 @@ jobs:
 
       # SUSFS official (simonpunk) - branch GKI Android 12 / 5.10
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-      SUSFS_BRANCH: gki-android12-5.10
+      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
       SUSFS_REF: ${{ inputs.susfs_ref }}
+      ALLOW_PARTIAL_SUSFS: ${{ inputs.allow_partial_susfs }}
 
       # Clang
       CLANG_SOURCE: ${{ inputs.clang_source }}
@@ -299,14 +313,14 @@ jobs:
           fi
 
           # ------------------------------------------------
-          # patch kernel
+          # patch kernel (toleran)
           # Kernel 5.10.276 lebih baru dari target patch SUSFS, jadi
           # beberapa hunk (contoh: fs/stat.c) sering meleset konteks.
           #   -F3 : fuzz maksimal
           #   -l  : abaikan beda whitespace
           # Hunk yang tetap ditolak (.rej) di-merge otomatis pakai
-          # wiggle. Kalau masih gagal, build berhenti dan file .rej
-          # diupload sebagai artifact "SUSFS-Diagnostics".
+          # wiggle. Kalau masih gagal, ringkasan dicetak di akhir log
+          # dan file .rej diupload sebagai artifact SUSFS-Diagnostics.
           # ------------------------------------------------
           PATCH_LOG="$GITHUB_WORKSPACE/susfs-patch.log"
           DIAG_DIR="$GITHUB_WORKSPACE/susfs-diag"
@@ -321,20 +335,19 @@ jobs:
           if grep -qiE "can't find file to patch|no file to patch|malformed patch|only garbage" "$PATCH_LOG"; then
             cp "$PATCH_LOG" "$DIAG_DIR/"
             echo "::error::Patch SUSFS menunjuk file yang tidak ada di kernel ini (lihat artifact SUSFS-Diagnostics)"
+            grep -iE "can't find file|no file to patch|File to patch" "$PATCH_LOG" || true
             exit 1
           fi
 
           mapfile -t REJECTS < <(find . -name '*.rej' -not -path './.git/*' | sort)
+          UNRESOLVED=()
 
           echo "Exit patch: $PATCH_STATUS | file .rej: ${#REJECTS[@]}"
-          grep -E 'with fuzz|FAILED' "$PATCH_LOG" || true
 
           if [[ "${#REJECTS[@]}" -gt 0 ]]; then
             echo "::warning::${#REJECTS[@]} file .rej, coba merge otomatis pakai wiggle"
 
             sudo apt-get install -y wiggle || echo "wiggle tidak bisa diinstall"
-
-            UNRESOLVED=()
 
             for REJ in "${REJECTS[@]}"; do
               TARGET="${REJ%.rej}"
@@ -363,21 +376,96 @@ jobs:
             done
 
             find . -name '*.porig' -not -path './.git/*' -delete || true
+          fi
 
-            if [[ "${#UNRESOLVED[@]}" -gt 0 ]]; then
-              cp "$PATCH_LOG" "$DIAG_DIR/"
+          if [[ "${#UNRESOLVED[@]}" -gt 0 ]]; then
+            cp "$PATCH_LOG" "$DIAG_DIR/"
+            for REJ in "${UNRESOLVED[@]}"; do
+              cp --parents "$REJ" "$DIAG_DIR/"
+              if [[ -f "${REJ%.rej}" ]]; then
+                cp --parents "${REJ%.rej}" "$DIAG_DIR/"
+              fi
+            done
+
+            echo "=================== RINGKASAN GAGAL PATCH SUSFS ==================="
+            echo "Kernel : $KERNEL_VERSION"
+            echo "SUSFS  : $SUSFS_BRANCH @ $SUSFS_COMMIT"
+            echo "Hunk gagal:"
+            grep -E 'FAILED' "$PATCH_LOG" || true
+            echo "File .rej yang belum terselesaikan:"
+            printf ' - %s\n' "${UNRESOLVED[@]}"
+            echo "==================================================================="
+
+            CRIT_RE='(Makefile|Kconfig|\.h)\.rej$'
+            CRITICAL=0
+            for REJ in "${UNRESOLVED[@]}"; do
+              if [[ "$REJ" =~ $CRIT_RE ]]; then
+                CRITICAL=1
+              fi
+            done
+
+            if [[ "$ALLOW_PARTIAL_SUSFS" == "true" && "$CRITICAL" -eq 0 ]]; then
+              echo "::warning::allow_partial_susfs aktif: lanjut build, fitur SUSFS pada file di atas TIDAK akan berfungsi"
+              printf '%s\n' "${UNRESOLVED[@]}" > "$GITHUB_WORKSPACE/susfs-partial.txt"
               for REJ in "${UNRESOLVED[@]}"; do
-                cp --parents "$REJ" "$DIAG_DIR/"
-                [[ -f "${REJ%.rej}" ]] && cp --parents "${REJ%.rej}" "$DIAG_DIR/"
+                rm -f "$REJ"
               done
-
-              echo "Hunk yang belum bisa diterapkan:"
-              printf ' - %s\n' "${UNRESOLVED[@]}"
-              echo "::error::Patch SUSFS tidak bisa diterapkan penuh ke kernel $KERNEL_VERSION. Download artifact SUSFS-Diagnostics, atau coba isi susfs_ref dengan commit SUSFS yang lebih cocok."
+            else
+              if [[ "$CRITICAL" -eq 1 ]]; then
+                echo "Ada hunk di Makefile/Kconfig/header yang gagal, tidak bisa dilanjutkan walau allow_partial_susfs aktif."
+              fi
+              echo "::error::Patch SUSFS tidak bisa diterapkan penuh ke kernel $KERNEL_VERSION. Download artifact SUSFS-Diagnostics; opsi lain: susfs_branch = gki-android12-5.10-dev, susfs_ref = commit lain, atau allow_partial_susfs."
               exit 1
             fi
+          fi
 
-            echo "Semua hunk yang ditolak berhasil di-merge pakai wiggle"
+          # ------------------------------------------------
+          # compat fix (masalah upstream Android 12 / 5.10):
+          # susfs_statfs_by_dentry() dipanggil di fs/statfs.c sebelum
+          # prototipenya terlihat -> implicit declaration (error di clang).
+          # Dijalankan hanya kalau polanya memang ada, aman kalau tidak.
+          # ------------------------------------------------
+          if [[ -f fs/statfs.c ]] && grep -q 'susfs_statfs_by_dentry' fs/statfs.c; then
+            python3 - <<'PYFIX' || echo "::warning::compat fix statfs gagal dijalankan (lanjut)"
+          import re, pathlib, sys
+
+          name = "susfs_statfs_by_dentry"
+          p = pathlib.Path("fs/statfs.c")
+          s = p.read_text()
+          first = s.find(name)
+          if first < 0:
+              sys.exit(0)
+
+          proto_re = re.compile(
+              r"^[ \t]*(?:extern[ \t]+)?(?:int|bool|void)[ \t]+" + name + r"\s*\([^;{}]*\)\s*;",
+              re.M,
+          )
+          m = proto_re.search(s)
+
+          if m and m.start() <= first:
+              print("statfs fix: prototype sudah ada sebelum pemakaian, skip")
+              sys.exit(0)
+
+          proto = m.group(0).strip() if m else None
+
+          if proto is None:
+              d = pathlib.Path("fs/susfs.c").read_text(errors="ignore")
+              md = re.search(
+                  r"^(?:int|bool|void)[ \t]+" + name + r"\s*\([^{;]*\)\s*\{",
+                  d,
+                  re.M,
+              )
+              if not md:
+                  print("statfs fix: definisi tidak ditemukan, skip")
+                  sys.exit(0)
+              proto = md.group(0).rstrip("{").rstrip() + ";"
+
+          incs = list(re.finditer(r"^#include[^\n]*\n", s, re.M))
+          pos = incs[-1].end() if incs else 0
+          s = s[:pos] + "\n" + proto + "\n" + s[pos:]
+          p.write_text(s)
+          print("statfs fix: prototype disisipkan ->", proto)
+          PYFIX
           fi
 
           # patch sisi KernelSU (opsional)
@@ -668,6 +756,13 @@ jobs:
               echo "skip   $OPT (tidak ada di Kconfig)"
             fi
           done
+
+          # mode partial: hunk fs/stat.c gagal -> matikan SUS_KSTAT
+          if [[ -f "$GITHUB_WORKSPACE/susfs-partial.txt" ]] \
+            && grep -q 'fs/stat.c' "$GITHUB_WORKSPACE/susfs-partial.txt"; then
+            ./scripts/config --file "$CONFIG" --disable KSU_SUSFS_SUS_KSTAT
+            echo "partial: KSU_SUSFS_SUS_KSTAT dimatikan (hunk fs/stat.c gagal)"
+          fi
 
           if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig init/Kconfig; then
