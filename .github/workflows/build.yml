@@ -298,12 +298,86 @@ jobs:
             cp -v "$PATCH_DIR"/include/linux/* include/linux/
           fi
 
+          # ------------------------------------------------
           # patch kernel
-          if ! patch -p1 --forward --no-backup-if-mismatch < "$KPATCH"; then
-            echo "===== HUNK GAGAL (.rej) ====="
-            find . -name '*.rej' -not -path './.git/*' -print -exec cat {} \; || true
-            echo "::error::Patch SUSFS gagal diterapkan ke kernel $KERNEL_VERSION (lihat .rej di atas)"
+          # Kernel 5.10.276 lebih baru dari target patch SUSFS, jadi
+          # beberapa hunk (contoh: fs/stat.c) sering meleset konteks.
+          #   -F3 : fuzz maksimal
+          #   -l  : abaikan beda whitespace
+          # Hunk yang tetap ditolak (.rej) di-merge otomatis pakai
+          # wiggle. Kalau masih gagal, build berhenti dan file .rej
+          # diupload sebagai artifact "SUSFS-Diagnostics".
+          # ------------------------------------------------
+          PATCH_LOG="$GITHUB_WORKSPACE/susfs-patch.log"
+          DIAG_DIR="$GITHUB_WORKSPACE/susfs-diag"
+          mkdir -p "$DIAG_DIR"
+
+          set +e
+          patch -p1 --forward -F3 -l --no-backup-if-mismatch \
+            < "$KPATCH" 2>&1 | tee "$PATCH_LOG"
+          PATCH_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          if grep -qiE "can't find file to patch|no file to patch|malformed patch|only garbage" "$PATCH_LOG"; then
+            cp "$PATCH_LOG" "$DIAG_DIR/"
+            echo "::error::Patch SUSFS menunjuk file yang tidak ada di kernel ini (lihat artifact SUSFS-Diagnostics)"
             exit 1
+          fi
+
+          mapfile -t REJECTS < <(find . -name '*.rej' -not -path './.git/*' | sort)
+
+          echo "Exit patch: $PATCH_STATUS | file .rej: ${#REJECTS[@]}"
+          grep -E 'with fuzz|FAILED' "$PATCH_LOG" || true
+
+          if [[ "${#REJECTS[@]}" -gt 0 ]]; then
+            echo "::warning::${#REJECTS[@]} file .rej, coba merge otomatis pakai wiggle"
+
+            sudo apt-get install -y wiggle || echo "wiggle tidak bisa diinstall"
+
+            UNRESOLVED=()
+
+            for REJ in "${REJECTS[@]}"; do
+              TARGET="${REJ%.rej}"
+              echo "::group::wiggle $TARGET"
+
+              if [[ -f "$TARGET" ]] && command -v wiggle > /dev/null 2>&1; then
+                cp "$TARGET" "$TARGET.pre-wiggle"
+
+                if wiggle --replace "$TARGET" "$REJ" \
+                  && ! grep -qE '^(<<<<<<<|>>>>>>>)' "$TARGET"; then
+                  echo "OK: $TARGET"
+                  rm -f "$REJ" "$TARGET.pre-wiggle"
+                else
+                  echo "GAGAL: $TARGET (file dikembalikan)"
+                  mv -f "$TARGET.pre-wiggle" "$TARGET"
+                  UNRESOLVED+=("$REJ")
+                  cat "$REJ"
+                fi
+              else
+                echo "GAGAL: $TARGET (file/wiggle tidak ada)"
+                UNRESOLVED+=("$REJ")
+                cat "$REJ"
+              fi
+
+              echo "::endgroup::"
+            done
+
+            find . -name '*.porig' -not -path './.git/*' -delete || true
+
+            if [[ "${#UNRESOLVED[@]}" -gt 0 ]]; then
+              cp "$PATCH_LOG" "$DIAG_DIR/"
+              for REJ in "${UNRESOLVED[@]}"; do
+                cp --parents "$REJ" "$DIAG_DIR/"
+                [[ -f "${REJ%.rej}" ]] && cp --parents "${REJ%.rej}" "$DIAG_DIR/"
+              done
+
+              echo "Hunk yang belum bisa diterapkan:"
+              printf ' - %s\n' "${UNRESOLVED[@]}"
+              echo "::error::Patch SUSFS tidak bisa diterapkan penuh ke kernel $KERNEL_VERSION. Download artifact SUSFS-Diagnostics, atau coba isi susfs_ref dengan commit SUSFS yang lebih cocok."
+              exit 1
+            fi
+
+            echo "Semua hunk yang ditolak berhasil di-merge pakai wiggle"
           fi
 
           # patch sisi KernelSU (opsional)
@@ -903,4 +977,18 @@ jobs:
           name: SpecterxAnyaa-stable-Changelog
           path: output/changelog.txt
           if-no-files-found: error
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 23. Upload SUSFS Diagnostics (hanya ada kalau patch bermasalah)
+      # --------------------------------------------------
+      - name: Upload SUSFS Diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SUSFS-Diagnostics
+          path: |
+            susfs-diag
+            susfs-patch.log
+          if-no-files-found: ignore
           retention-days: 14
