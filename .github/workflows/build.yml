@@ -1,4 +1,4 @@
-name: SpecterxAnyaa-stable - Android 12 GKI 5.10.276 (SukiSU Nova + SUSFS)
+name: SpecterxAnyaa-stable - Android 12 GKI 5.10.276 (SukiSU Nova)
 
 on:
   workflow_dispatch:
@@ -41,23 +41,15 @@ on:
         type: string
         default: ""
 
-      susfs_branch:
-        description: "Branch SUSFS (simonpunk/susfs4ksu)"
-        type: choice
-        default: "gki-android12-5.10"
-        options:
-          - "gki-android12-5.10"
-          - "gki-android12-5.10-dev"
-
-      susfs_ref:
-        description: "SUSFS tag/commit (kosongkan = latest dari branch di atas)"
-        type: string
-        default: ""
-
-      allow_partial_susfs:
-        description: "Lanjut build walau sebagian hunk SUSFS gagal (bukan Makefile/Kconfig/header). Fitur terkait mati."
+      include_disable_thermal:
+        description: "Sertakan modul Magisk Kreapic Disable Thermal sebagai artifact terpisah (RISIKO OVERHEAT)"
         type: boolean
-        default: false
+        default: true
+
+      thermal_ref:
+        description: "Tag/branch Kreapic-Disable-Thermal (default v1.1)"
+        type: string
+        default: "v1.1"
 
       build_zip:
         description: "Build AnyKernel3 Universal ZIP"
@@ -90,17 +82,15 @@ jobs:
       KSU_BRANCH: main
       KSU_REF: ${{ inputs.ksu_ref }}
 
-      # SUSFS official (simonpunk) - branch GKI Android 12 / 5.10
-      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-      SUSFS_BRANCH: ${{ inputs.susfs_branch }}
-      SUSFS_REF: ${{ inputs.susfs_ref }}
-      ALLOW_PARTIAL_SUSFS: ${{ inputs.allow_partial_susfs }}
-
       # Clang
       CLANG_SOURCE: ${{ inputs.clang_source }}
       CLANG_VERSION: ${{ inputs.clang_version }}
       CLANG_BRANCH: main
       NEUTRON_TAG: ${{ inputs.neutron_tag }}
+
+      # Disable thermal (modul Magisk, bukan bagian kernel)
+      THERMAL_REPO: https://github.com/mahisataruna/Kreapic-Disable-Thermal.git
+      THERMAL_REF: ${{ inputs.thermal_ref }}
 
       KBUILD_BUILD_USER: userbuild
       KBUILD_BUILD_HOST: yannz34u's 
@@ -108,7 +98,7 @@ jobs:
       CROSS_COMPILE: aarch64-linux-gnu-
       CROSS_COMPILE_COMPAT: arm-linux-gnueabi-
 
-      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.276-SUSFS.zip
+      ZIP_NAME: SpecterxAnyaa-stable-Universal-Android12-GKI-5.10.276.zip
 
     steps:
       # --------------------------------------------------
@@ -261,239 +251,7 @@ jobs:
           echo "SukiSU Nova: $KSU_REPO @ $KSU_COMMIT (commits: $KSU_COUNT)"
 
       # --------------------------------------------------
-      # 6. Integrate SUSFS (official, simonpunk/susfs4ksu)
-      #
-      # - clone branch gki-android12-5.10 (latest HEAD, atau susfs_ref)
-      # - copy fs/ + include/linux/ milik SUSFS
-      # - apply 50_add_susfs_in_*.patch ke kernel source
-      # - apply 10_enable_susfs_for_ksu.patch ke KernelSU kalau ada
-      #   dan cocok (dry-run dulu; kalau Nova sudah punya SUSFS bawaan
-      #   patch ini di-skip)
-      # --------------------------------------------------
-      - name: Integrate SUSFS
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          SUSFS_DIR="$RUNNER_TEMP/susfs4ksu"
-          rm -rf "$SUSFS_DIR"
-
-          git clone --branch "$SUSFS_BRANCH" "$SUSFS_REPO" "$SUSFS_DIR"
-
-          if [[ -n "${SUSFS_REF:-}" ]]; then
-            git -C "$SUSFS_DIR" checkout "$SUSFS_REF"
-          fi
-
-          SUSFS_COMMIT="$(git -C "$SUSFS_DIR" rev-parse --short HEAD)"
-          PATCH_DIR="$SUSFS_DIR/kernel_patches"
-
-          test -d "$PATCH_DIR"
-
-          KPATCH="$(find "$PATCH_DIR" -maxdepth 1 -type f -name '50_add_susfs_in_*.patch' | sort | head -n 1)"
-
-          if [[ -z "$KPATCH" ]]; then
-            echo "Isi kernel_patches:"
-            ls -la "$PATCH_DIR"
-            echo "::error::Patch 50_add_susfs_in_*.patch tidak ditemukan di SUSFS $SUSFS_BRANCH"
-            exit 1
-          fi
-
-          echo "SUSFS: $SUSFS_BRANCH @ $SUSFS_COMMIT"
-          echo "Kernel patch: $(basename "$KPATCH")"
-
-          cd "$KERNEL_DIR"
-
-          # file baru milik SUSFS (fs/susfs.c, include/linux/susfs*.h, dst)
-          if [[ -d "$PATCH_DIR/fs" ]]; then
-            cp -v "$PATCH_DIR"/fs/* fs/
-          fi
-
-          if [[ -d "$PATCH_DIR/include/linux" ]]; then
-            cp -v "$PATCH_DIR"/include/linux/* include/linux/
-          fi
-
-          # ------------------------------------------------
-          # patch kernel (toleran)
-          # Kernel 5.10.276 lebih baru dari target patch SUSFS, jadi
-          # beberapa hunk (contoh: fs/stat.c) sering meleset konteks.
-          #   -F3 : fuzz maksimal
-          #   -l  : abaikan beda whitespace
-          # Hunk yang tetap ditolak (.rej) di-merge otomatis pakai
-          # wiggle. Kalau masih gagal, ringkasan dicetak di akhir log
-          # dan file .rej diupload sebagai artifact SUSFS-Diagnostics.
-          # ------------------------------------------------
-          PATCH_LOG="$GITHUB_WORKSPACE/susfs-patch.log"
-          DIAG_DIR="$GITHUB_WORKSPACE/susfs-diag"
-          mkdir -p "$DIAG_DIR"
-
-          set +e
-          patch -p1 --forward -F3 -l --no-backup-if-mismatch \
-            < "$KPATCH" 2>&1 | tee "$PATCH_LOG"
-          PATCH_STATUS=${PIPESTATUS[0]}
-          set -e
-
-          if grep -qiE "can't find file to patch|no file to patch|malformed patch|only garbage" "$PATCH_LOG"; then
-            cp "$PATCH_LOG" "$DIAG_DIR/"
-            echo "::error::Patch SUSFS menunjuk file yang tidak ada di kernel ini (lihat artifact SUSFS-Diagnostics)"
-            grep -iE "can't find file|no file to patch|File to patch" "$PATCH_LOG" || true
-            exit 1
-          fi
-
-          mapfile -t REJECTS < <(find . -name '*.rej' -not -path './.git/*' | sort)
-          UNRESOLVED=()
-
-          echo "Exit patch: $PATCH_STATUS | file .rej: ${#REJECTS[@]}"
-
-          if [[ "${#REJECTS[@]}" -gt 0 ]]; then
-            echo "::warning::${#REJECTS[@]} file .rej, coba merge otomatis pakai wiggle"
-
-            sudo apt-get install -y wiggle || echo "wiggle tidak bisa diinstall"
-
-            for REJ in "${REJECTS[@]}"; do
-              TARGET="${REJ%.rej}"
-              echo "::group::wiggle $TARGET"
-
-              if [[ -f "$TARGET" ]] && command -v wiggle > /dev/null 2>&1; then
-                cp "$TARGET" "$TARGET.pre-wiggle"
-
-                if wiggle --replace "$TARGET" "$REJ" \
-                  && ! grep -qE '^(<<<<<<<|>>>>>>>)' "$TARGET"; then
-                  echo "OK: $TARGET"
-                  rm -f "$REJ" "$TARGET.pre-wiggle"
-                else
-                  echo "GAGAL: $TARGET (file dikembalikan)"
-                  mv -f "$TARGET.pre-wiggle" "$TARGET"
-                  UNRESOLVED+=("$REJ")
-                  cat "$REJ"
-                fi
-              else
-                echo "GAGAL: $TARGET (file/wiggle tidak ada)"
-                UNRESOLVED+=("$REJ")
-                cat "$REJ"
-              fi
-
-              echo "::endgroup::"
-            done
-
-            find . -name '*.porig' -not -path './.git/*' -delete || true
-          fi
-
-          if [[ "${#UNRESOLVED[@]}" -gt 0 ]]; then
-            cp "$PATCH_LOG" "$DIAG_DIR/"
-            for REJ in "${UNRESOLVED[@]}"; do
-              cp --parents "$REJ" "$DIAG_DIR/"
-              if [[ -f "${REJ%.rej}" ]]; then
-                cp --parents "${REJ%.rej}" "$DIAG_DIR/"
-              fi
-            done
-
-            echo "=================== RINGKASAN GAGAL PATCH SUSFS ==================="
-            echo "Kernel : $KERNEL_VERSION"
-            echo "SUSFS  : $SUSFS_BRANCH @ $SUSFS_COMMIT"
-            echo "Hunk gagal:"
-            grep -E 'FAILED' "$PATCH_LOG" || true
-            echo "File .rej yang belum terselesaikan:"
-            printf ' - %s\n' "${UNRESOLVED[@]}"
-            echo "==================================================================="
-
-            CRIT_RE='(Makefile|Kconfig|\.h)\.rej$'
-            CRITICAL=0
-            for REJ in "${UNRESOLVED[@]}"; do
-              if [[ "$REJ" =~ $CRIT_RE ]]; then
-                CRITICAL=1
-              fi
-            done
-
-            if [[ "$ALLOW_PARTIAL_SUSFS" == "true" && "$CRITICAL" -eq 0 ]]; then
-              echo "::warning::allow_partial_susfs aktif: lanjut build, fitur SUSFS pada file di atas TIDAK akan berfungsi"
-              printf '%s\n' "${UNRESOLVED[@]}" > "$GITHUB_WORKSPACE/susfs-partial.txt"
-              for REJ in "${UNRESOLVED[@]}"; do
-                rm -f "$REJ"
-              done
-            else
-              if [[ "$CRITICAL" -eq 1 ]]; then
-                echo "Ada hunk di Makefile/Kconfig/header yang gagal, tidak bisa dilanjutkan walau allow_partial_susfs aktif."
-              fi
-              echo "::error::Patch SUSFS tidak bisa diterapkan penuh ke kernel $KERNEL_VERSION. Download artifact SUSFS-Diagnostics; opsi lain: susfs_branch = gki-android12-5.10-dev, susfs_ref = commit lain, atau allow_partial_susfs."
-              exit 1
-            fi
-          fi
-
-          # ------------------------------------------------
-          # compat fix (masalah upstream Android 12 / 5.10):
-          # susfs_statfs_by_dentry() dipanggil di fs/statfs.c sebelum
-          # prototipenya terlihat -> implicit declaration (error di clang).
-          # Dijalankan hanya kalau polanya memang ada, aman kalau tidak.
-          # ------------------------------------------------
-          if [[ -f fs/statfs.c ]] && grep -q 'susfs_statfs_by_dentry' fs/statfs.c; then
-            python3 - <<'PYFIX' || echo "::warning::compat fix statfs gagal dijalankan (lanjut)"
-          import re, pathlib, sys
-
-          name = "susfs_statfs_by_dentry"
-          p = pathlib.Path("fs/statfs.c")
-          s = p.read_text()
-          first = s.find(name)
-          if first < 0:
-              sys.exit(0)
-
-          proto_re = re.compile(
-              r"^[ \t]*(?:extern[ \t]+)?(?:int|bool|void)[ \t]+" + name + r"\s*\([^;{}]*\)\s*;",
-              re.M,
-          )
-          m = proto_re.search(s)
-
-          if m and m.start() <= first:
-              print("statfs fix: prototype sudah ada sebelum pemakaian, skip")
-              sys.exit(0)
-
-          proto = m.group(0).strip() if m else None
-
-          if proto is None:
-              d = pathlib.Path("fs/susfs.c").read_text(errors="ignore")
-              md = re.search(
-                  r"^(?:int|bool|void)[ \t]+" + name + r"\s*\([^{;]*\)\s*\{",
-                  d,
-                  re.M,
-              )
-              if not md:
-                  print("statfs fix: definisi tidak ditemukan, skip")
-                  sys.exit(0)
-              proto = md.group(0).rstrip("{").rstrip() + ";"
-
-          incs = list(re.finditer(r"^#include[^\n]*\n", s, re.M))
-          pos = incs[-1].end() if incs else 0
-          s = s[:pos] + "\n" + proto + "\n" + s[pos:]
-          p.write_text(s)
-          print("statfs fix: prototype disisipkan ->", proto)
-          PYFIX
-          fi
-
-          # patch sisi KernelSU (opsional)
-          KSU_PATCH="$PATCH_DIR/KernelSU/10_enable_susfs_for_ksu.patch"
-
-          if [[ -f "$KSU_PATCH" ]]; then
-            if patch -p1 --dry-run --forward -d "$KERNEL_DIR/KernelSU" < "$KSU_PATCH" > /dev/null 2>&1; then
-              patch -p1 --forward --no-backup-if-mismatch -d "$KERNEL_DIR/KernelSU" < "$KSU_PATCH"
-              echo "KernelSU side patch: applied"
-            else
-              echo "::warning::10_enable_susfs_for_ksu.patch tidak cocok dengan SukiSU Nova (di-skip, kemungkinan Nova sudah punya integrasi SUSFS sendiri)"
-            fi
-          else
-            echo "KernelSU side patch: tidak ada di branch ini (skip)"
-          fi
-
-          SUSFS_VERSION="$(grep -m1 -E '^#define[[:space:]]+SUSFS_VERSION' include/linux/susfs.h 2>/dev/null | cut -d'"' -f2 || true)"
-          SUSFS_VERSION="${SUSFS_VERSION:-unknown}"
-
-          test -f include/linux/susfs.h
-
-          echo "SUSFS_COMMIT=$SUSFS_COMMIT" >> "$GITHUB_ENV"
-          echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
-
-          echo "SUSFS terpasang: $SUSFS_VERSION ($SUSFS_COMMIT)"
-
-      # --------------------------------------------------
-      # 7. Setup Clang (AOSP prebuilt / Neutron Clang)
+      # 6. Setup Clang (AOSP prebuilt / Neutron Clang)
       #
       # aosp    : 1) rilis GitHub Neebe3289/aosp-clang (ada r614150 = Clang 23.0.1)
       #           2) fallback sparse clone googlesource prebuilts/clang
@@ -646,7 +404,7 @@ jobs:
           echo "Clang dir: $TOOLCHAIN_DIR"
 
       # --------------------------------------------------
-      # 8. Verify Compiler
+      # 7. Verify Compiler
       # --------------------------------------------------
       - name: Verify Clang
         shell: bash
@@ -660,7 +418,7 @@ jobs:
           command -v ld.lld
 
       # --------------------------------------------------
-      # 9. Prepare Build Environment
+      # 8. Prepare Build Environment
       # --------------------------------------------------
       - name: Prepare Build Environment
         shell: bash
@@ -682,11 +440,10 @@ jobs:
           echo "Clang source: $CLANG_SOURCE"
           echo "Compiler: $CLANG_ACTUAL_VER"
           echo "Root: SukiSU Nova @ $KSU_COMMIT"
-          echo "SUSFS: $SUSFS_VERSION @ $SUSFS_COMMIT"
           echo "Output: $OUT_DIR"
 
       # --------------------------------------------------
-      # 10. Configure GKI Defconfig
+      # 9. Configure GKI Defconfig
       # --------------------------------------------------
       - name: Configure GKI Defconfig
         shell: bash
@@ -710,7 +467,7 @@ jobs:
           test -f "$OUT_DIR/.config"
 
       # --------------------------------------------------
-      # 11. Configure Kernel (SukiSU Nova + SUSFS)
+      # 10. Configure Kernel (SukiSU Nova)
       # --------------------------------------------------
       - name: Configure SpecterxAnyaa-stable
         shell: bash
@@ -730,39 +487,8 @@ jobs:
             --enable KPROBE_EVENTS \
             --enable EXT4_FS \
             --enable KSU \
-            --disable KSU_DEBUG
-
-          # SUSFS: aktifkan hanya opsi yang memang ada di Kconfig
-          # (opsi antar versi SUSFS bisa beda, jadi dicek dulu)
-          SUSFS_OPTS="
-            KSU_SUSFS
-            KSU_SUSFS_HAS_MAGIC_MOUNT
-            KSU_SUSFS_SUS_PATH
-            KSU_SUSFS_SUS_MOUNT
-            KSU_SUSFS_SUS_KSTAT
-            KSU_SUSFS_SPOOF_UNAME
-            KSU_SUSFS_ENABLE_LOG
-            KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
-            KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-            KSU_SUSFS_OPEN_REDIRECT
-          "
-
-          for OPT in $SUSFS_OPTS; do
-            if grep -Rqs -E "^config ${OPT}[[:space:]]*$" \
-              KernelSU/kernel fs --include='Kconfig*'; then
-              ./scripts/config --file "$CONFIG" --enable "$OPT"
-              echo "enable $OPT"
-            else
-              echo "skip   $OPT (tidak ada di Kconfig)"
-            fi
-          done
-
-          # mode partial: hunk fs/stat.c gagal -> matikan SUS_KSTAT
-          if [[ -f "$GITHUB_WORKSPACE/susfs-partial.txt" ]] \
-            && grep -q 'fs/stat.c' "$GITHUB_WORKSPACE/susfs-partial.txt"; then
-            ./scripts/config --file "$CONFIG" --disable KSU_SUSFS_SUS_KSTAT
-            echo "partial: KSU_SUSFS_SUS_KSTAT dimatikan (hunk fs/stat.c gagal)"
-          fi
+            --disable KSU_DEBUG \
+            --disable KSU_SUSFS
 
           if grep -Rqs '^config CC_OPTIMIZE_FOR_PERFORMANCE' \
             arch/Kconfig init/Kconfig; then
@@ -815,15 +541,15 @@ jobs:
             exit 1
           fi
 
-          if ! grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG"; then
-            echo "::error::CONFIG_KSU_SUSFS=y tidak aktif setelah olddefconfig (cek patch SUSFS / Kconfig Nova)"
+          if grep -q '^CONFIG_KSU_SUSFS=y' "$CONFIG"; then
+            echo "::error::SUSFS aktif tapi patch SUSFS tidak diterapkan"
             exit 1
           fi
 
-          echo "SukiSU Nova + SUSFS configuration verified."
+          echo "SukiSU Nova configuration verified."
 
       # --------------------------------------------------
-      # 12. Build Kernel
+      # 11. Build Kernel
       # --------------------------------------------------
       - name: Build SpecterxAnyaa-stable Kernel
         shell: bash
@@ -837,7 +563,6 @@ jobs:
           echo "Kernel: $KERNEL_VERSION"
           echo "Name: $KERNEL_NAME"
           echo "Compiler: $CLANG_ACTUAL_VER"
-          echo "SUSFS: $SUSFS_VERSION ($SUSFS_COMMIT)"
           echo "Jobs: ${{ inputs.build_jobs }}"
 
           set +e
@@ -869,7 +594,7 @@ jobs:
           fi
 
       # --------------------------------------------------
-      # 13. Verify Kernel Output
+      # 12. Verify Kernel Output
       # --------------------------------------------------
       - name: Verify Kernel Output
         shell: bash
@@ -893,7 +618,7 @@ jobs:
           find "$OUT_DIR" -type f -name '*.ko' -print | head -50 || true
 
       # --------------------------------------------------
-      # 14. Checkout AnyKernel3
+      # 13. Checkout AnyKernel3
       # --------------------------------------------------
       - name: Checkout AnyKernel3
         if: success() && inputs.build_zip
@@ -905,7 +630,7 @@ jobs:
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 15. Configure AnyKernel3
+      # 14. Configure AnyKernel3
       # --------------------------------------------------
       - name: Configure SpecterxAnyaa-stable AnyKernel3
         if: success() && inputs.build_zip
@@ -923,7 +648,7 @@ jobs:
           ### AnyKernel3 Ramdisk Mod Script
 
           properties() { '
-          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.276 (SukiSU Nova + SUSFS)
+          kernel.string=SpecterxAnyaa-stable Android 12 GKI 5.10.276 (SukiSU Nova)
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -950,7 +675,7 @@ jobs:
           ui_print '-----------------------------------------------';
           ui_print '           SPECTERxANYAA-STABLE';
           ui_print '       ANDROID 12 | GKI 5.10.276';
-          ui_print '       ROOT: SUKISU NOVA + SUSFS';
+          ui_print '            ROOT: SUKISU NOVA';
           ui_print '-----------------------------------------------';
           ui_print ' ';
 
@@ -963,7 +688,7 @@ jobs:
           AK3EOF
 
       # --------------------------------------------------
-      # 16. Package Universal ZIP
+      # 15. Package Universal ZIP
       # --------------------------------------------------
       - name: Package SpecterxAnyaa-stable Universal ZIP
         if: success() && inputs.build_zip
@@ -983,7 +708,7 @@ jobs:
           ls -lh "$GITHUB_WORKSPACE/output/$ZIP_NAME"
 
       # --------------------------------------------------
-      # 17. Generate Changelog
+      # 16. Generate Changelog
       # --------------------------------------------------
       - name: Generate Build Changelog
         if: success()
@@ -997,7 +722,6 @@ jobs:
             echo "SPECTERxANYAA-STABLE"
             echo "Android 12 | GKI 5.10.276"
             echo "Root: SukiSU Nova ($KSU_COMMIT)"
-            echo "SUSFS: $SUSFS_VERSION ($SUSFS_BRANCH @ $SUSFS_COMMIT)"
             echo "Compiler: $CLANG_ACTUAL_VER"
             echo "Build: $(date -u '+%Y-%m-%d %H:%M UTC')"
             echo
@@ -1012,20 +736,74 @@ jobs:
           cat "$GITHUB_WORKSPACE/output/changelog.txt"
 
       # --------------------------------------------------
-      # 18. Upload Universal ZIP Artifact
+      # Kreapic Disable Thermal (modul Magisk, artifact terpisah)
+      # Bukan patch kernel: modul ini di-flash lewat Magisk/KernelSU
+      # dan mematikan thermal engine di userspace.
+      # --------------------------------------------------
+      - name: Package Kreapic Disable Thermal Module
+        if: success() && inputs.include_disable_thermal
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TH_DIR="$RUNNER_TEMP/kreapic-disable-thermal"
+          rm -rf "$TH_DIR"
+
+          if ! git clone --depth 1 --branch "$THERMAL_REF" "$THERMAL_REPO" "$TH_DIR"; then
+            echo "::warning::Ref $THERMAL_REF tidak ditemukan, pakai default branch"
+            rm -rf "$TH_DIR"
+            git clone --depth 1 "$THERMAL_REPO" "$TH_DIR"
+          fi
+
+          test -f "$TH_DIR/module.prop"
+          test -d "$TH_DIR/META-INF"
+
+          TH_VER="$(grep -m1 '^version=' "$TH_DIR/module.prop" | cut -d= -f2 | tr -cd 'A-Za-z0-9._-' || true)"
+          TH_ZIP="$GITHUB_WORKSPACE/output/Kreapic-Disable-Thermal-${TH_VER:-$THERMAL_REF}.zip"
+
+          mkdir -p "$GITHUB_WORKSPACE/output"
+
+          (
+            cd "$TH_DIR"
+            zip -r9 "$TH_ZIP" . \
+              -x '.git/*' \
+              -x '.git' \
+              -x '.github/*'
+          )
+
+          test -s "$TH_ZIP"
+          unzip -l "$TH_ZIP" | head -n 30
+
+          echo "Modul thermal: $TH_ZIP"
+
+      # --------------------------------------------------
+      # 17. Upload Universal ZIP Artifact
       # --------------------------------------------------
       - name: Upload Universal ZIP
         if: success() && inputs.build_zip
         uses: actions/upload-artifact@v4
         with:
-          name: SpecterxAnyaa-stable-Universal-GKI-5.10.276-SUSFS
+          name: SpecterxAnyaa-stable-Universal-GKI-5.10.276
           path: output/${{ env.ZIP_NAME }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
       # --------------------------------------------------
-      # 19. Upload Kernel Image
+      # Upload Kreapic Disable Thermal Module
+      # --------------------------------------------------
+      - name: Upload Disable Thermal Module
+        if: success() && inputs.include_disable_thermal
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kreapic-Disable-Thermal-Module
+          path: output/Kreapic-Disable-Thermal-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      # --------------------------------------------------
+      # 18. Upload Kernel Image
       # --------------------------------------------------
       - name: Upload Kernel Image
         if: success()
@@ -1038,7 +816,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 20. Upload Kernel Config
+      # 19. Upload Kernel Config
       # --------------------------------------------------
       - name: Upload Kernel Config
         if: always()
@@ -1050,7 +828,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 21. Upload Build Log
+      # 20. Upload Build Log
       # --------------------------------------------------
       - name: Upload Build Log
         if: always()
@@ -1063,7 +841,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 22. Upload Changelog
+      # 21. Upload Changelog
       # --------------------------------------------------
       - name: Upload Changelog
         if: success()
@@ -1072,18 +850,4 @@ jobs:
           name: SpecterxAnyaa-stable-Changelog
           path: output/changelog.txt
           if-no-files-found: error
-          retention-days: 14
-
-      # --------------------------------------------------
-      # 23. Upload SUSFS Diagnostics (hanya ada kalau patch bermasalah)
-      # --------------------------------------------------
-      - name: Upload SUSFS Diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: SUSFS-Diagnostics
-          path: |
-            susfs-diag
-            susfs-patch.log
-          if-no-files-found: ignore
           retention-days: 14
